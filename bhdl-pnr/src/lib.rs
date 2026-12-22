@@ -1225,6 +1225,43 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     } else {
         Vec::new()
     };
+    // SATELLITES (BHDL_PNR_SATELLITES=1): a functional group with a
+    // parent part was laid out at init with every child beside the
+    // parent pin it serves. Hold that arrangement as one rigid body
+    // through the solve, so the optimizer moves the group and cannot
+    // pull the children away from their pins. Their rotation is held
+    // too. Skipped when sibling blocks are already rigid (the two
+    // would fight) and for groups with any fixed or pinned member.
+    let mut rigid_groups = rigid_groups;
+    let mut theta_held = vec![false; board.components.len()];
+    if rigid_groups.is_empty() && std::env::var("BHDL_PNR_SATELLITES").is_ok() {
+        let idx_of: std::collections::BTreeMap<ComponentId, usize> =
+            board.components.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        for g in &board.groups {
+            let Some(leader) = g.parent.and_then(|p| idx_of.get(&p).copied()) else { continue };
+            let mut ids: Vec<usize> = g.members.iter().filter_map(|m| idx_of.get(m).copied()).collect();
+            if !ids.contains(&leader) {
+                ids.push(leader);
+            }
+            if ids.len() < 2 || ids.iter().any(|&ci| !board.components[ci].placement.is_free()) {
+                continue;
+            }
+            let (lx, ly) = (board.components[leader].x, board.components[leader].y);
+            for &ci in &ids {
+                theta_held[ci] = true;
+            }
+            rigid_groups.push((
+                leader,
+                ids.iter()
+                    .map(|&ci| (ci, board.components[ci].x - lx, board.components[ci].y - ly))
+                    .collect(),
+            ));
+        }
+        if !rigid_groups.is_empty() {
+            info!("satellites: {} group(s) held rigid around their parent part", rigid_groups.len());
+        }
+    }
+    let rigid_groups = rigid_groups;
 
     if !mirror_classes.is_empty() {
         // INIT-STAMP: replicate the reference sibling's INITIAL layout
@@ -1410,6 +1447,11 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             for &(ci, ..) in members {
                 forces.dx[ci] = fx;
                 forces.dy[ci] = fy;
+            }
+        }
+        for (ci, held) in theta_held.iter().enumerate() {
+            if *held {
+                forces.d_theta[ci] = 0.0;
             }
         }
 

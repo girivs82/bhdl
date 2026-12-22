@@ -94,6 +94,8 @@ pub fn form_blocks(
             apply_placement_recipe(&mut block, board, recipe);
             log::info!("  Block '{}': using datasheet layout ({})",
                 block.name, recipe.reference.as_deref().unwrap_or(""));
+        } else if std::env::var("BHDL_PNR_SATELLITES").is_ok() && block.members.len() > 1 {
+            layout_block_at_pins(&mut block, board);
         } else {
             layout_block_netlist_driven(&mut block, board);
         }
@@ -270,6 +272,159 @@ fn layout_block_netlist_driven(block: &mut PlacementBlock, board: &Board) {
         pos.1 -= cy;
     }
 
+    block.internal_positions = positions;
+}
+
+/// Internal block layout that puts each child beside the anchor pin it
+/// serves (BHDL_PNR_SATELLITES=1).
+///
+/// This is how a person lays a block out: the big part goes down first and
+/// every small part sits just outside the pin it hangs off, turned so the
+/// connecting pad faces that pin. Two things differ from the side-stacking
+/// layout above:
+/// - Children that share a net with several anchor pins (decoupling
+///   capacitors on a multi-pin supply rail) are spread over those pins, one
+///   child per pin, instead of all landing at the first pin found.
+/// - A child sits at its pin's position along the package side, and only
+///   moves along the side as far as needed to clear its neighbours.
+fn layout_block_at_pins(block: &mut PlacementBlock, board: &Board) {
+    let n = block.members.len();
+    let anchor_idx = block.anchor.unwrap_or(block.members[0]);
+    let anchor_local = block.members.iter().position(|&m| m == anchor_idx).unwrap_or(0);
+    let anchor = &board.components[anchor_idx];
+    let (ic_w, ic_h) = (anchor.width_mm, anchor.height_mm);
+    let is_ground = |net: &PnrNet| {
+        let name = net.name.to_ascii_uppercase();
+        name == "GND" || name.starts_with("GND") || name.ends_with("GND") || name.contains("VSS")
+    };
+
+    // (child local index, side, pin coordinate along the side, child pin dx)
+    let mut placed: Vec<(usize, Side, f64, f64)> = Vec::new();
+    let mut pin_load: HashMap<PinId, usize> = HashMap::default();
+    for (local_i, &global_i) in block.members.iter().enumerate() {
+        if global_i == anchor_idx {
+            continue;
+        }
+        let child = &board.components[global_i];
+        // Every anchor pin this child shares a net with: (ground?, pin, child pin dx).
+        let mut options: Vec<(bool, &PinPosition, f64)> = Vec::new();
+        for net in &board.nets {
+            let Some(&(_, child_pid)) = net.pins.iter().find(|(cid, _)| *cid == child.id) else { continue };
+            let child_dx = child.pins.iter().find(|p| p.pin_id == child_pid).map_or(0.0, |p| p.dx);
+            for &(cid, pid) in &net.pins {
+                if cid != anchor.id {
+                    continue;
+                }
+                if let Some(pin) = anchor.pins.iter().find(|p| p.pin_id == pid && !p.unplaced) {
+                    options.push((is_ground(net), pin, child_dx));
+                }
+            }
+        }
+        // Signal and supply pins decide the position; ground is everywhere.
+        if options.iter().any(|o| !o.0) {
+            options.retain(|o| !o.0);
+        }
+        // Least-loaded pin first, so parallel parts spread over a rail's pins.
+        let pick = options
+            .iter()
+            .min_by_key(|o| pin_load.get(&o.1.pin_id).copied().unwrap_or(0))
+            .copied();
+        log::debug!(
+            "  satellite '{}': {} candidate pin(s) [{}], chose {}",
+            child.name,
+            options.len(),
+            options.iter().map(|o| o.1.name.as_str()).collect::<Vec<_>>().join(","),
+            pick.map_or("none", |p| p.1.name.as_str())
+        );
+        if let Some(p) = pick {
+            log::debug!("    pin at ({:.2}, {:.2}), anchor {:.1} x {:.1}, bbox offset ({:.2}, {:.2})", p.1.dx, p.1.dy, ic_w, ic_h, anchor.bbox_dx, anchor.bbox_dy);
+        }
+        let (pin_dx, pin_dy, child_dx) = match pick {
+            Some((_, pin, cdx)) => {
+                *pin_load.entry(pin.pin_id).or_insert(0) += 1;
+                (pin.dx, pin.dy, cdx)
+            }
+            None => (0.0, ic_h, 0.0),
+        };
+        // The side is the package edge the pin is nearest to.
+        let (rx, ry) = (pin_dx / (ic_w / 2.0).max(0.1), pin_dy / (ic_h / 2.0).max(0.1));
+        let side = if rx.abs() >= ry.abs() {
+            if rx < 0.0 { Side::Left } else { Side::Right }
+        } else if ry < 0.0 {
+            Side::Top
+        } else {
+            Side::Bottom
+        };
+        let along = if matches!(side, Side::Left | Side::Right) { pin_dy } else { pin_dx };
+        placed.push((local_i, side, along, child_dx));
+    }
+
+    let mut positions = vec![(0.0, 0.0, 0.0); n];
+    let gap = 1.0;
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+        let mut row: Vec<(usize, f64, f64)> =
+            placed.iter().filter(|c| c.1 == side).map(|c| (c.0, c.2, c.3)).collect();
+        if row.is_empty() {
+            continue;
+        }
+        row.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        // A child lies across the side (long axis pointing at the anchor),
+        // so it takes its short dimension along the side.
+        let across = |li: usize| {
+            let c = &board.components[block.members[li]];
+            c.width_mm.min(c.height_mm) + 0.6
+        };
+        // Push neighbours apart along the side, then undo the average
+        // shift so the row stays centred on its pins.
+        let want: Vec<f64> = row.iter().map(|r| r.1).collect();
+        for i in 1..row.len() {
+            let need = (across(row[i - 1].0) + across(row[i].0)) / 2.0;
+            if row[i].1 < row[i - 1].1 + need {
+                row[i].1 = row[i - 1].1 + need;
+            }
+        }
+        let drift: f64 = row.iter().zip(&want).map(|(r, w)| r.1 - w).sum::<f64>() / row.len() as f64;
+        for (li, along, child_dx) in row {
+            let along = along - drift;
+            let c = &board.components[block.members[li]];
+            let reach = c.width_mm.max(c.height_mm) / 2.0;
+            // Long axis toward the anchor, connecting pad nearest to it.
+            let long_x = c.width_mm >= c.height_mm;
+            let pad_low = child_dx < 0.0;
+            positions[li] = match side {
+                Side::Right => (ic_w / 2.0 + gap + reach, along, if long_x == pad_low { 0.0 } else { 2.0 * half_pi }),
+                Side::Left => (-(ic_w / 2.0 + gap + reach), along, if long_x == pad_low { 2.0 * half_pi } else { 0.0 }),
+                Side::Bottom => (along, ic_h / 2.0 + gap + reach, if long_x == pad_low { half_pi } else { -half_pi }),
+                Side::Top => (along, -(ic_h / 2.0 + gap + reach), if long_x == pad_low { -half_pi } else { half_pi }),
+            };
+            if !long_x {
+                // A part that is already taller than wide needs a quarter turn less.
+                positions[li].2 -= half_pi;
+            }
+        }
+    }
+    positions[anchor_local] = (0.0, 0.0, 0.0);
+
+    // Bounding box, with each child's footprint turned as placed.
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for (li, &(dx, dy, theta)) in positions.iter().enumerate() {
+        let c = &board.components[block.members[li]];
+        let quarter = ((theta / half_pi).round() as i64).rem_euclid(2) == 1;
+        let (w, h) = if quarter { (c.height_mm, c.width_mm) } else { (c.width_mm, c.height_mm) };
+        min_x = min_x.min(dx - w / 2.0);
+        max_x = max_x.max(dx + w / 2.0);
+        min_y = min_y.min(dy - h / 2.0);
+        max_y = max_y.max(dy + h / 2.0);
+    }
+    let margin = 1.0;
+    block.width = (max_x - min_x) + margin * 2.0;
+    block.height = (max_y - min_y) + margin * 2.0;
+    let (cx, cy) = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+    for pos in &mut positions {
+        pos.0 -= cx;
+        pos.1 -= cy;
+    }
     block.internal_positions = positions;
 }
 
