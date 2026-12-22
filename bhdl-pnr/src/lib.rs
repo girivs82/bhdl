@@ -1652,6 +1652,25 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         info!("Detailed placement: HPWL {:.1} -> {:.1}mm ({:.1}%)",
             wl0, wl1, (wl0 - wl1) / wl0 * 100.0);
     }
+    // 4.6 Alignment (BHDL_PNR_ALIGN=1): free parts join a near
+    // neighbour's centre line, so the placement reads as rows and
+    // columns. Rigid block members stay where their block put them.
+    if std::env::var("BHDL_PNR_ALIGN").is_ok() {
+        let mut movable = vec![true; board.components.len()];
+        for (ci, _) in &rigid_restore {
+            movable[*ci] = false;
+        }
+        let wl0 = placement::analytical::compute_hpwl(&board);
+        let moved = placement::align::align(&mut board, &movable);
+        if moved > 0 {
+            info!(
+                "Alignment: {} part(s) lined up, HPWL {:.1} -> {:.1}mm",
+                moved,
+                wl0,
+                placement::analytical::compute_hpwl(&board)
+            );
+        }
+    }
     for (ci, orig) in rigid_restore {
         board.components[ci].placement = orig;
     }
@@ -3128,6 +3147,9 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         debug_check_foreign_pads(&board, &final_routes, "final");
     }
     let mut drc_violations = legalization::check_drc(&board, &final_routes);
+    for v in &drc_violations {
+        debug!("drc: {:?} at ({:.2}, {:.2}): {}", v.kind, v.location.0, v.location.1, v.description);
+    }
 
     // 7. Metrics
     let hpwl = analytical::compute_hpwl(&board);

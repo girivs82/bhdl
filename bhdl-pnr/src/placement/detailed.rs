@@ -56,7 +56,7 @@ fn connection_centroid(board: &Board, k: usize) -> Option<(f64, f64)> {
     }
 }
 
-fn is_legal(board: &Board, k: usize) -> bool {
+pub(crate) fn is_legal(board: &Board, k: usize) -> bool {
     let ec = board.config.edge_clearance_mm;
     let bw = board.config.outline.width();
     let bh = board.config.outline.height();

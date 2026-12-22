@@ -911,7 +911,19 @@ pub fn check_drc(board: &Board, routes: &[Route]) -> Vec<DrcViolation> {
     // Check for unrouted nets (skip plane-connected power/ground)
     for (i, net) in board.nets.iter().enumerate() {
         if net.pins.len() >= 2 && !net.is_plane_connected(&board.layer_stack) {
-            if i >= routes.len() || routes[i].is_empty() {
+            // A net is only routable between pads that exist: pins the
+            // footprint has no pad slot for emit no copper, so a net
+            // with fewer than two real pads has nothing to join.
+            let real_pads = net
+                .pins
+                .iter()
+                .filter(|&&(cid, pid)| {
+                    board.components.iter().any(|c| {
+                        c.id == cid && c.pins.iter().any(|p| p.pin_id == pid && !p.unplaced)
+                    })
+                })
+                .count();
+            if real_pads >= 2 && (i >= routes.len() || routes[i].is_empty()) {
                 violations.push(DrcViolation {
                     kind: DrcViolationKind::UnroutedNet,
                     location: (0.0, 0.0),
