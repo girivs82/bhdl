@@ -1,0 +1,219 @@
+//! Redraws routed paths the way a careful person would leave them:
+//! the fewest corners, long straight runs, and every corner a clean 45 degrees.
+//!
+//! The grid search hands over legal but grid-shaped paths. Here each stretch
+//! of a path is replaced, wherever the exact clearance rules allow it, by the
+//! canonical two-segment form (one straight run plus one diagonal).
+
+use super::board::*;
+use super::geom::*;
+use super::index::{self, Index, Kind, Ref};
+use std::collections::HashSet;
+
+/// A polyline of one net on one layer whose two ends must stay where they are.
+#[derive(Clone, Debug)]
+pub struct Wire {
+    pub net: NetId,
+    pub layer: u8,
+    pub width: Nm,
+    pub clr: Nm,
+    pub pts: Vec<Pt>,
+    items: Vec<u32>,
+}
+
+impl Wire {
+    pub fn new(net: NetId, layer: u8, width: Nm, clr: Nm, pts: Vec<Pt>) -> Wire {
+        Wire { net, layer, width, clr, pts, items: Vec::new() }
+    }
+}
+
+fn collinear(a: Pt, b: Pt, c: Pt) -> bool {
+    let cr = (b.x - a.x) as i128 * (c.y - b.y) as i128 - (b.y - a.y) as i128 * (c.x - b.x) as i128;
+    let dot = (b.x - a.x) as i128 * (c.x - b.x) as i128 + (b.y - a.y) as i128 * (c.y - b.y) as i128;
+    cr == 0 && dot >= 0
+}
+
+fn simplify(pts: &mut Vec<Pt>) {
+    pts.dedup();
+    let mut i = 1;
+    while i + 1 < pts.len() {
+        if collinear(pts[i - 1], pts[i], pts[i + 1]) {
+            pts.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn path_len(p: &[Pt]) -> f64 {
+    p.windows(2).map(|s| s[0].dist(s[1])).sum()
+}
+
+fn is_octilinear(a: Pt, b: Pt) -> bool {
+    let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+    dx == 0 || dy == 0 || dx == dy
+}
+
+/// Ways to join two points with at most one 45-degree corner: the corner points to insert.
+fn canonical(a: Pt, b: Pt) -> Vec<Vec<Pt>> {
+    if is_octilinear(a, b) {
+        return vec![vec![]];
+    }
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let m = dx.abs().min(dy.abs());
+    let diag = Pt::new(m * dx.signum(), m * dy.signum());
+    let straight = Pt::new(dx - diag.x, dy - diag.y);
+    vec![vec![a + straight], vec![a + diag]]
+}
+
+/// Cosine-sign test: is the corner at `b` gentler than a right angle?
+fn gentle(a: Pt, b: Pt, c: Pt) -> bool {
+    let dot = (b.x - a.x) as i128 * (c.x - b.x) as i128 + (b.y - a.y) as i128 * (c.y - b.y) as i128;
+    dot > 0
+}
+
+pub struct Tidy {
+    pub ix: Index,
+    pub wires: Vec<Wire>,
+}
+
+impl Tidy {
+    /// `ix` holds everything fixed on the board; wires and vias are added to it here.
+    pub fn new(mut ix: Index, mut wires: Vec<Wire>, vias: &[Via], via_clr: impl Fn(NetId) -> Nm) -> Tidy {
+        for v in vias {
+            ix.add(v.shape(), v.net, v.layers, Kind::Via, via_clr(v.net), Ref::None);
+        }
+        // Split wires where another wire of the same net ends on them, so junctions survive.
+        let mut ends: HashSet<(NetId, Pt)> = HashSet::new();
+        for w in &wires {
+            ends.insert((w.net, w.pts[0]));
+            ends.insert((w.net, *w.pts.last().unwrap()));
+        }
+        for v in vias {
+            ends.insert((v.net, v.at));
+        }
+        let mut split = Vec::new();
+        for w in wires.drain(..) {
+            let mut cur = vec![w.pts[0]];
+            for k in 1..w.pts.len() {
+                cur.push(w.pts[k]);
+                if k + 1 < w.pts.len() && ends.contains(&(w.net, w.pts[k])) {
+                    split.push(Wire { pts: std::mem::replace(&mut cur, vec![w.pts[k]]), items: Vec::new(), ..w.clone() });
+                }
+            }
+            split.push(Wire { pts: cur, items: Vec::new(), ..w });
+        }
+        let mut t = Tidy { ix, wires: split };
+        for wi in 0..t.wires.len() {
+            simplify(&mut t.wires[wi].pts);
+            t.index_wire(wi);
+        }
+        t
+    }
+
+    fn index_wire(&mut self, wi: usize) {
+        let w = &self.wires[wi];
+        let mut ids = Vec::new();
+        for s in w.pts.windows(2) {
+            ids.push(self.ix.add(Shape::capsule(s[0], s[1], w.width / 2), w.net, 1 << w.layer, Kind::Track, w.clr, Ref::None));
+        }
+        self.wires[wi].items = ids;
+    }
+
+    fn legal(&self, w: &Wire, pts: &[Pt]) -> bool {
+        pts.windows(2).all(|s| {
+            let probe = index::probe(Shape::capsule(s[0], s[1], w.width / 2), w.net, 1 << w.layer, Kind::Track, w.clr);
+            self.ix.conflict(&probe, 0, |_, _| false).is_none()
+        })
+    }
+
+    /// Try to redraw stretches of one wire in canonical form. Returns true if it changed.
+    fn tidy_wire(&mut self, wi: usize) -> bool {
+        let mut changed = false;
+        loop {
+            let w = self.wires[wi].clone();
+            let n = w.pts.len();
+            let mut best: Option<Vec<Pt>> = None;
+            'search: for i in 0..n.saturating_sub(1) {
+                for j in (i + 1..n).rev() {
+                    let old = &w.pts[i..=j];
+                    let old_len = path_len(old);
+                    let mut options = canonical(w.pts[i], w.pts[j]);
+                    // Leave a pad with the diagonal against the pad, where it shows least.
+                    if i == 0 && j != n - 1 {
+                        options.reverse();
+                    }
+                    for mid in options {
+                        if mid.len() + 2 > old.len() || (mid.len() + 2 == old.len() && j - i < 2) {
+                            // Not fewer points than before: only worth it if the old stretch was off-angle.
+                            let off = old.windows(2).any(|s| !is_octilinear(s[0], s[1]));
+                            if !off {
+                                continue;
+                            }
+                        }
+                        let mut cand = vec![w.pts[i]];
+                        cand.extend(mid);
+                        cand.push(w.pts[j]);
+                        let new_len = path_len(&cand);
+                        let fewer = cand.len() < old.len();
+                        let off = old.windows(2).any(|s| !is_octilinear(s[0], s[1]));
+                        if !(new_len < old_len - 1000.0 || (new_len <= old_len + 1000.0 && fewer) || (off && new_len <= old_len * 1.05 + 50_000.0)) {
+                            continue;
+                        }
+                        // Corners with the rest of the wire must stay gentle.
+                        if i > 0 && !gentle(w.pts[i - 1], cand[0], cand[1]) {
+                            continue;
+                        }
+                        if j + 1 < n && !gentle(cand[cand.len() - 2], cand[cand.len() - 1], w.pts[j + 1]) {
+                            continue;
+                        }
+                        if !self.legal(&w, &cand) {
+                            continue;
+                        }
+                        let mut pts = w.pts[..i].to_vec();
+                        pts.extend(cand);
+                        pts.extend_from_slice(&w.pts[j + 1..]);
+                        best = Some(pts);
+                        break 'search;
+                    }
+                }
+            }
+            match best {
+                Some(mut pts) => {
+                    simplify(&mut pts);
+                    for id in std::mem::take(&mut self.wires[wi].items) {
+                        self.ix.remove(id);
+                    }
+                    self.wires[wi].pts = pts;
+                    self.index_wire(wi);
+                    changed = true;
+                }
+                None => return changed,
+            }
+        }
+    }
+
+    pub fn run(&mut self) {
+        for _ in 0..3 {
+            let mut any = false;
+            for wi in 0..self.wires.len() {
+                any |= self.tidy_wire(wi);
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+
+    pub fn tracks(&self) -> Vec<Track> {
+        let mut out = Vec::new();
+        for w in &self.wires {
+            for s in w.pts.windows(2) {
+                if s[0] != s[1] {
+                    out.push(Track { a: s[0], b: s[1], width: w.width, layer: w.layer, net: w.net });
+                }
+            }
+        }
+        out
+    }
+}

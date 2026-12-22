@@ -2599,6 +2599,50 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     info!("Routing complete: {} pass1, {} pass2",
         routed_pass1, final_routes.iter().filter(|r| !r.is_empty()).count() - routed_pass1);
 
+    // 5.3. ALTERNATIVE BACKEND (BHDL_PNR_ROUTER=octo): the octilinear
+    // negotiating router redraws every ordinary signal net on the
+    // empty board. Copper that is already committed for other reasons
+    // (certified channel stamps, plane fanout drops) stays, and every
+    // later pass (completion, plane drops, validation, pour repair)
+    // runs on its result unchanged.
+    if routing::octo::enabled() {
+        let wanted: Vec<bool> = board
+            .nets
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                // A pour on a signal layer is routed too: the router
+                // models the fill, joins what the fill cannot reach
+                // and re-joins pads its own tracks cut off. Nets on a
+                // dedicated plane layer keep the via-drop machinery.
+                let pour = n
+                    .plane_layer
+                    .and_then(|pl| board.layer_stack.layers.get(pl))
+                    .map(|l| l.kind == crate::types::LayerKind::Signal);
+                let routed = match pour {
+                    None => true,
+                    Some(on_signal) => on_signal && std::env::var("BHDL_PNR_OCTO_NO_POURS").is_err(),
+                };
+                n.pins.len() >= 2 && routed && !stamped_idx.contains(&i)
+            })
+            .collect();
+        let kept: Vec<Route> = final_routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| if wanted[i] { Route::empty(r.net_id) } else { r.clone() })
+            .collect();
+        match routing::octo::route_board(&board, &kept, &wanted) {
+            Ok(new_routes) => {
+                for (i, r) in new_routes.into_iter().enumerate() {
+                    if wanted[i] {
+                        final_routes[i] = r;
+                    }
+                }
+            }
+            Err(e) => log::warn!("octo router: board could not be read back ({e}); keeping the default routes"),
+        }
+    }
+
     // 5.4. COMPLETION: pass 1 is via-less and pass 2 only takes nets
     // with NO copper — a net that reached some sinks on the pin layer
     // but has a sink unreachable without vias (a back-side pad) stays
