@@ -199,16 +199,11 @@ pub fn build_board(
 
         // Pin count drives the default-package fit (computed before the
         // full pin_defs vec because package resolution needs it first).
+        let pin_pads = pin_pad_map(&instance.attributes, &module_def.attributes);
         let pin_defs_count = module_def
             .pins
             .iter()
-            .filter(|&&pid| {
-                netlist
-                    .pins
-                    .get(pid)
-                    .map(|p| !p.is_virtual)
-                    .unwrap_or(false)
-            })
+            .filter(|&&pid| pin_has_copper(netlist, &pin_pads, pid))
             .count();
 
         // An ALL-VIRTUAL entity (a composition parent like ECC83Dual —
@@ -253,13 +248,7 @@ pub fn build_board(
             .pins
             .iter()
             .copied()
-            .filter(|&pid| {
-                netlist
-                    .pins
-                    .get(pid)
-                    .map(|p| !p.is_virtual)
-                    .unwrap_or(false)
-            })
+            .filter(|&pid| pin_has_copper(netlist, &pin_pads, pid))
             .collect();
 
         let pins: Vec<PinPosition> = if let Some(ref fp) = footprint {
@@ -301,67 +290,30 @@ pub fn build_board(
                     drill_slot_mm: pad.drill_slot,
                 }
             };
-            let mut used = vec![false; fp.pads.len()];
-            let numeric: Option<Vec<usize>> = {
-                let mut idx: Vec<(usize, usize)> = Vec::new();
-                let mut ok = true;
-                for (i, pad) in fp.pads.iter().enumerate() {
-                    match pad.pad_number.parse::<usize>() {
-                        Ok(n) => idx.push((n, i)),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
+            let def_names: Vec<String> = pin_defs
+                .iter()
+                .map(|&pid| {
+                    netlist
+                        .pins
+                        .get(pid)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default()
+                })
+                .collect();
+            let (pairing, used) = pair_pins_to_pads(fp, &def_names, &pin_pads);
+            for (pname, _) in pin_pads.iter() {
+                if !def_names.iter().any(|n| n.eq_ignore_ascii_case(pname)) {
+                    log::warn!(
+                        "entity '{}': pin_pads names '{}', which is not a pin of the entity",
+                        module_def.name, pname
+                    );
                 }
-                if ok {
-                    idx.sort();
-                    Some(idx.into_iter().map(|(_, i)| i).collect())
-                } else {
-                    None
-                }
-            };
+            }
             let mut out: Vec<PinPosition> = Vec::new();
-            for (di, &pid) in pin_defs.iter().enumerate() {
-                let pname = netlist
-                    .pins
-                    .get(pid)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default();
-                let by_name = fp
-                    .pads
-                    .iter()
-                    .position(|p| p.pad_number.eq_ignore_ascii_case(&pname));
-                // ONLY the provably-safe layers ship: exact name match
-                // (pad_number == pin name — passives "1"/"2", lettered
-                // A/K), else the original emission-index pairing.
-                // Numeric reordering strategies measured worse-or-noise
-                // under nondeterministic trials — parked until seed
-                // determinism lands and pairing changes can be A/B'd
-                // (see memory: pds pins on NC pads = real evidence the
-                // index contract breaks on SOME footprint; find WHICH
-                // deterministically).
-                // Numeric order: def i pairs with the pad NUMBERED
-                // i+1 (entities declare pins in package-numbering
-                // order). SHIPPED ON A/B EVIDENCE at frozen seed 42:
-                // byte-identical output on every board whose pads were
-                // already index-aligned; strictly better on
-                // intent_system_demo (copper clearance+mask violations
-                // → CLEAN, silk 12→8) — the board whose footprint
-                // emission order genuinely diverges from numbering.
-                let chosen = by_name
-                    .filter(|&i| !used[i])
-                    .or_else(|| {
-                        numeric
-                            .as_ref()
-                            .and_then(|ord| ord.get(di).copied())
-                            .filter(|&i| !used[i])
-                    })
-                    .or_else(|| Some(di).filter(|&i| i < used.len() && !used[i]))
-                    .or_else(|| used.iter().position(|u| !u));
+            for (di, pname) in def_names.into_iter().enumerate() {
+                let chosen = pairing[di];
                 match chosen {
                     Some(i) => {
-                        used[i] = true;
                         let pad = &fp.pads[i];
                         out.push(PinPosition {
                             pin_id: PinId::default(),
@@ -1500,6 +1452,138 @@ fn build_net_lookups(
     (pin_inst_to_net, inst_pin_to_net)
 }
 
+/// An entity's declared pin → pad designator table.
+///
+/// `attribute pin_pads = "PA0=14, PA1=15, VDD_1=32";` on an entity
+/// states which package pad each named pin sits on. It exists because
+/// declaration order is a poor carrier for the pinout: MCU entities
+/// declare pins by port (PA0..PA15, PB0..) while the package numbers
+/// them around the body, so "def i ↔ pad i+1" lands every signal on a
+/// neighbour's pad. Keys are upper-cased pin names; values are pad
+/// designators as the footprint spells them.
+pub type PinPadMap = std::collections::BTreeMap<String, String>;
+
+/// Entity attributes are copied onto each instance by the synthesizer,
+/// so the instance is asked first and the module definition second.
+pub fn pin_pad_map(
+    instance_attrs: &std::collections::HashMap<String, String>,
+    module_attrs: &std::collections::HashMap<String, String>,
+) -> PinPadMap {
+    let mut map = PinPadMap::new();
+    let Some(raw) = instance_attrs
+        .get("pin_pads")
+        .or_else(|| module_attrs.get("pin_pads"))
+    else {
+        return map;
+    };
+    for item in raw.trim().trim_matches('"').split(',') {
+        let Some((pin, pad)) = item.split_once('=') else { continue };
+        let (pin, pad) = (pin.trim(), pad.trim());
+        if !pin.is_empty() && !pad.is_empty() {
+            map.insert(pin.to_ascii_uppercase(), pad.to_string());
+        }
+    }
+    map
+}
+
+/// Does this pin definition own a pad? Every non-virtual pin does. A
+/// `virtual` pin normally does not (it is a relay with no copper), but
+/// one the entity places on a pad through `pin_pads` is a real package
+/// pin and must be wired like any other — the STM32 entities mark
+/// VDD_1 virtual to gate their expansion, and without this its pad
+/// would ship unconnected.
+fn pin_has_copper(netlist: &Netlist, pin_pads: &PinPadMap, pid: NlPinId) -> bool {
+    netlist
+        .pins
+        .get(pid)
+        .map(|p| !p.is_virtual || pin_pads.contains_key(&p.name.to_ascii_uppercase()))
+        .unwrap_or(false)
+}
+
+/// Pair an entity's pins (definition order) with footprint pads.
+/// Returns, per pin, the index of its pad in `fp.pads` (None when the
+/// package has no slot left), and which pads were taken.
+///
+/// Strongest first:
+///   0. declared pad: `pin_pads` names the pad designator outright.
+///      All declared pins claim their pads before anything else pairs.
+///   1. name match (pad_number == pin name, case-insens.) — passives
+///      ("1"/"2") and lettered pads (A/K).
+///   2. numeric pad order: when every pad_number parses as a number,
+///      def i pairs with the pad numbered i+1 (entities without a
+///      `pin_pads` table declare pins in package-numbering order).
+///   3. emission order among still-unused pads.
+pub fn pair_pins_to_pads(
+    fp: &bhdl_components::ComponentFootprint,
+    pin_names: &[String],
+    pin_pads: &PinPadMap,
+) -> (Vec<Option<usize>>, Vec<bool>) {
+    let mut used = vec![false; fp.pads.len()];
+    let mut pairing: Vec<Option<usize>> = vec![None; pin_names.len()];
+    for (di, pname) in pin_names.iter().enumerate() {
+        let Some(want) = pin_pads.get(&pname.to_ascii_uppercase()) else { continue };
+        match fp
+            .pads
+            .iter()
+            .enumerate()
+            .position(|(i, p)| !used[i] && p.pad_number.eq_ignore_ascii_case(want))
+        {
+            Some(i) => {
+                used[i] = true;
+                pairing[di] = Some(i);
+            }
+            None => log::error!(
+                "pin '{}' is declared on pad '{}', which footprint '{}' does not have \
+                 (or another pin already took it) — falling back to order pairing",
+                pname, want, fp.footprint_name
+            ),
+        }
+    }
+    let numeric: Option<Vec<usize>> = {
+        let mut idx: Vec<(usize, usize)> = Vec::new();
+        let mut ok = true;
+        for (i, pad) in fp.pads.iter().enumerate() {
+            match pad.pad_number.parse::<usize>() {
+                Ok(n) => idx.push((n, i)),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            idx.sort();
+            Some(idx.into_iter().map(|(_, i)| i).collect())
+        } else {
+            None
+        }
+    };
+    for (di, pname) in pin_names.iter().enumerate() {
+        if pairing[di].is_some() {
+            continue;
+        }
+        let by_name = fp
+            .pads
+            .iter()
+            .position(|p| p.pad_number.eq_ignore_ascii_case(pname));
+        let chosen = by_name
+            .filter(|&i| !used[i])
+            .or_else(|| {
+                numeric
+                    .as_ref()
+                    .and_then(|ord| ord.get(di).copied())
+                    .filter(|&i| !used[i])
+            })
+            .or_else(|| Some(di).filter(|&i| i < used.len() && !used[i]))
+            .or_else(|| used.iter().position(|u| !u));
+        if let Some(i) = chosen {
+            used[i] = true;
+            pairing[di] = Some(i);
+        }
+    }
+    (pairing, used)
+}
+
 /// Resolve a ConnectionPoint to (InstanceId, pin_index) where pin_index
 /// is the position in the module definition's non-virtual pin list.
 fn resolve_connection(
@@ -1512,33 +1596,23 @@ fn resolve_connection(
             let pi = netlist.pin_instances.get(*pi_id)?;
             let instance = netlist.instances.get(pi.instance)?;
             let module = netlist.modules.get(instance.definition)?;
-            // Find pin index among non-virtual pins
+            let pin_pads = pin_pad_map(&instance.attributes, &module.attributes);
+            // Find pin index among the pins that own copper
             let pin_index = module
                 .pins
                 .iter()
-                .filter(|&&pid| {
-                    netlist
-                        .pins
-                        .get(pid)
-                        .map(|p| !p.is_virtual)
-                        .unwrap_or(false)
-                })
+                .filter(|&&pid| pin_has_copper(netlist, &pin_pads, pid))
                 .position(|&pid| pid == pi.pin_def)?;
             Some((pi.instance, pin_index))
         }
         ConnectionPoint::InstancePin(inst_id, pin_id) => {
             let instance = netlist.instances.get(*inst_id)?;
             let module = netlist.modules.get(instance.definition)?;
+            let pin_pads = pin_pad_map(&instance.attributes, &module.attributes);
             let pin_index = module
                 .pins
                 .iter()
-                .filter(|&&pid| {
-                    netlist
-                        .pins
-                        .get(pid)
-                        .map(|p| !p.is_virtual)
-                        .unwrap_or(false)
-                })
+                .filter(|&&pid| pin_has_copper(netlist, &pin_pads, pid))
                 .position(|&pid| pid == *pin_id)?;
             Some((*inst_id, pin_index))
         }
@@ -2093,10 +2167,11 @@ pub fn resolve_package_name(
 pub fn geometric_pin_adjacency(
     package: &str,
     pin_names: &[String],
+    pin_pads: &PinPadMap,
 ) -> Option<Vec<(String, String)>> {
     let fp = ipc7351::standard_package(package)
         .map(|family| ipc7351::generate_footprint(&family, ipc7351::DensityLevel::Nominal))?;
-    geometric_pin_adjacency_from_footprint(&fp, pin_names)
+    geometric_pin_adjacency_from_footprint(&fp, pin_names, pin_pads)
 }
 
 /// Same adjacency criterion applied to an IMPORTED footprint — a
@@ -2107,9 +2182,10 @@ pub fn geometric_pin_adjacency(
 pub fn geometric_pin_adjacency_from_kicad_mod(
     content: &str,
     pin_names: &[String],
+    pin_pads: &PinPadMap,
 ) -> Option<Vec<(String, String)>> {
     let imported = crate::footprint::import_kicad_mod(content).ok()?;
-    geometric_pin_adjacency_from_footprint(&imported.footprint, pin_names)
+    geometric_pin_adjacency_from_footprint(&imported.footprint, pin_names, pin_pads)
 }
 
 /// Core of the criterion, over any `ComponentFootprint` (generated or
@@ -2119,51 +2195,19 @@ pub fn geometric_pin_adjacency_from_kicad_mod(
 pub fn geometric_pin_adjacency_from_footprint(
     fp: &bhdl_components::ComponentFootprint,
     pin_names: &[String],
+    pin_pads: &PinPadMap,
 ) -> Option<Vec<(String, String)>> {
     if pin_names.len() < 3 || fp.pads.len() < 3 {
         return None;
     }
-    // Same pairing ladder as build_board (name → numeric → emission).
-    let mut used = vec![false; fp.pads.len()];
-    let numeric: Option<Vec<usize>> = {
-        let mut idx: Vec<(usize, usize)> = Vec::new();
-        let mut ok = true;
-        for (i, pad) in fp.pads.iter().enumerate() {
-            match pad.pad_number.parse::<usize>() {
-                Ok(n) => idx.push((n, i)),
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            idx.sort();
-            Some(idx.into_iter().map(|(_, i)| i).collect())
-        } else {
-            None
-        }
-    };
+    // Same pairing as build_board (declared pad → name → numeric →
+    // emission).
+    let (pairing, _) = pair_pins_to_pads(fp, pin_names, pin_pads);
     let mut pos: Vec<(String, f64, f64)> = Vec::new();
-    for (di, pname) in pin_names.iter().enumerate() {
-        let by_name = fp
-            .pads
-            .iter()
-            .position(|p| p.pad_number.eq_ignore_ascii_case(pname));
-        let chosen = by_name
-            .filter(|&i| !used[i])
-            .or_else(|| {
-                numeric
-                    .as_ref()
-                    .and_then(|ord| ord.get(di).copied())
-                    .filter(|&i| !used[i])
-            })
-            .or_else(|| Some(di).filter(|&i| i < used.len() && !used[i]))
-            .or_else(|| used.iter().position(|u| !u));
+    for (pname, chosen) in pin_names.iter().zip(pairing) {
         // A pin with no pad slot has no geometry — skip it here (the
         // build_board path reports it loudly as unplaced).
         let Some(i) = chosen else { continue };
-        used[i] = true;
         pos.push((pname.clone(), fp.pads[i].x_position, fp.pads[i].y_position));
     }
     if pos.len() < 3 {
@@ -2209,13 +2253,77 @@ mod geometric_adjacency_tests {
         (1..=n).map(|i| i.to_string()).collect()
     }
 
+    fn soic8() -> bhdl_components::ComponentFootprint {
+        let family = ipc7351::standard_package("SOIC-8").expect("SOIC-8 resolves");
+        ipc7351::generate_footprint(&family, ipc7351::DensityLevel::Nominal)
+    }
+
+    fn attrs(pin_pads: &str) -> std::collections::HashMap<String, String> {
+        [("pin_pads".to_string(), pin_pads.to_string())].into_iter().collect()
+    }
+
+    #[test]
+    fn pin_pads_attribute_parses_quoted_and_spaced() {
+        let none = std::collections::HashMap::new();
+        let map = pin_pad_map(&attrs("\"OUT_A=1, in_a_n = 2,GND=4,VCC=8\""), &none);
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.get("IN_A_N").map(String::as_str), Some("2"));
+        // The instance wins over the module; no attribute means no table.
+        let both = pin_pad_map(&attrs("VCC=8"), &attrs("VCC=1"));
+        assert_eq!(both.get("VCC").map(String::as_str), Some("8"));
+        assert!(pin_pad_map(&none, &none).is_empty());
+    }
+
+    #[test]
+    fn declared_pads_override_declaration_order() {
+        // A dual comparator declared outputs first, supplies last: by
+        // order GND would take pad 7 and VCC pad 8. The table puts every
+        // pin on its package pad.
+        let fp = soic8();
+        let pins: Vec<String> = ["OUT_A", "IN_A_N", "IN_A_P", "IN_B_P", "IN_B_N", "OUT_B", "GND", "VCC"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let none = std::collections::HashMap::new();
+        let table = pin_pad_map(
+            &attrs("OUT_A=1,IN_A_N=2,IN_A_P=3,GND=4,IN_B_P=5,IN_B_N=6,OUT_B=7,VCC=8"),
+            &none,
+        );
+        let pad_of = |pairing: &[Option<usize>], pin: &str| -> String {
+            let i = pins.iter().position(|p| p == pin).unwrap();
+            fp.pads[pairing[i].unwrap()].pad_number.clone()
+        };
+        let (by_order, _) = pair_pins_to_pads(&fp, &pins, &PinPadMap::new());
+        assert_eq!(pad_of(&by_order, "GND"), "7");
+        let (by_table, used) = pair_pins_to_pads(&fp, &pins, &table);
+        assert_eq!(pad_of(&by_table, "GND"), "4");
+        assert_eq!(pad_of(&by_table, "OUT_B"), "7");
+        assert_eq!(pad_of(&by_table, "VCC"), "8");
+        assert!(used.iter().all(|&u| u));
+    }
+
+    #[test]
+    fn partial_table_leaves_the_rest_to_order() {
+        // Only one pin is declared; it claims its pad first and the other
+        // pins fill the free pads without taking it.
+        let fp = soic8();
+        let pins = names(8);
+        let table: PinPadMap = [("8".to_string(), "1".to_string())].into_iter().collect();
+        let (pairing, _) = pair_pins_to_pads(&fp, &pins, &table);
+        assert_eq!(fp.pads[pairing[7].unwrap()].pad_number, "1");
+        let mut seen: Vec<usize> = pairing.iter().map(|p| p.unwrap()).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 8, "every pin has its own pad");
+    }
+
     #[test]
     fn soic8_adjacency_is_geometric_not_numeric() {
         // SOIC-8: pins 1-4 down one column, 5-8 up the other. The
         // ordering approximation fabricates a 4↔5 bridge (opposite
         // corners, body width apart) and misses nothing else; geometry
         // must keep the six within-column gaps and DROP 4↔5.
-        let pairs = geometric_pin_adjacency("SOIC-8", &names(8)).expect("SOIC-8 resolves");
+        let pairs = geometric_pin_adjacency("SOIC-8", &names(8), &PinPadMap::new()).expect("SOIC-8 resolves");
         let has = |a: &str, b: &str| {
             pairs
                 .iter()
@@ -2237,7 +2345,7 @@ mod geometric_adjacency_tests {
         // SOT-23: pins 1,2 on one side, 3 centered opposite. Whatever
         // the generator's geometry says, the 1-2 gap (one pitch) must
         // be adjacent; the result must be a real subset of the 3 pairs.
-        let pairs = geometric_pin_adjacency("SOT-23", &names(3)).expect("SOT-23 resolves");
+        let pairs = geometric_pin_adjacency("SOT-23", &names(3), &PinPadMap::new()).expect("SOT-23 resolves");
         assert!(
             pairs
                 .iter()
@@ -2263,7 +2371,7 @@ mod geometric_adjacency_tests {
   (pad "4" smd roundrect (at 2.7 0)     (size 1.5 0.6) (layers "F.Cu"))
 )
 "#;
-        let pairs = geometric_pin_adjacency_from_kicad_mod(body, &names(4))
+        let pairs = geometric_pin_adjacency_from_kicad_mod(body, &names(4), &PinPadMap::new())
             .expect("kicad_mod resolves");
         let has = |a: &str, b: &str| {
             pairs
@@ -2274,13 +2382,13 @@ mod geometric_adjacency_tests {
         assert!(!has("2", "3"), "2-3 span the body: {pairs:?}");
         assert!(!has("1", "4"), "1-4 span the body: {pairs:?}");
         // Garbage content is a clean None, not a panic.
-        assert!(geometric_pin_adjacency_from_kicad_mod("(not a footprint", &names(4)).is_none());
+        assert!(geometric_pin_adjacency_from_kicad_mod("(not a footprint", &names(4), &PinPadMap::new()).is_none());
     }
 
     #[test]
     fn two_pin_and_unknown_packages_yield_none() {
-        assert!(geometric_pin_adjacency("0603", &names(2)).is_none());
-        assert!(geometric_pin_adjacency("NOT-A-PACKAGE", &names(4)).is_none());
+        assert!(geometric_pin_adjacency("0603", &names(2), &PinPadMap::new()).is_none());
+        assert!(geometric_pin_adjacency("NOT-A-PACKAGE", &names(4), &PinPadMap::new()).is_none());
     }
 
     #[test]

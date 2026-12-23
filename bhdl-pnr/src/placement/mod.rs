@@ -7,6 +7,7 @@
 //! Center-out placement: most-connected component anchored at board center,
 //! neighbors placed radially. Progressive freezing locks stable components.
 
+pub mod align;
 pub mod analytical;
 pub mod detailed;
 pub mod blocks;

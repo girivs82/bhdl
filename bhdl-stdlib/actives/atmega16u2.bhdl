@@ -100,6 +100,11 @@ entity ATmega16U2_QFN32(part_no: string = "ATMEGA16U2-MU") {
         RX = PD2;   // RXD1 (PD2, pin 8)
     }
 
+    // PINOUT: package pad of every pin, from the (pin N) notes on
+    // the declarations above. The layout engine pairs pins to pads
+    // by this table; declaration order (by port) is not pad order.
+    attribute pin_pads = "XTAL1=1,PC0=2,GND=3,VCC=4,PC2=5,PD0=6,PD1=7,PD2=8,PD3=9,PD4=10,PD5=11,PD6=12,PD7=13,PB0=14,PB1=15,PB2=16,PB3=17,PB4=18,PB5=19,PB6=20,PB7=21,PC7=22,PC6=23,PC1=24,PC5=25,PC4=26,UCAP=27,UGND=28,D_P=29,D_N=30,UVCC=31,AVCC=32,PAD=33";
+
     attribute component_class = "microcontroller";
     attribute i_supply        = 10mA;   // active, 16 MHz / 5 V (datasheet typ)
 

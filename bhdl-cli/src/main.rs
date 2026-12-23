@@ -3685,6 +3685,7 @@ async fn run_safety(
                 continue;
             }
             let Some(mdef) = netlist.modules.get(inst.definition) else { continue };
+            let pin_pads = bhdl_pnr::semantic::pin_pad_map(&inst.attributes, &mdef.attributes);
             let pin_names: Vec<String> = mdef
                 .pins
                 .iter()
@@ -3692,7 +3693,10 @@ async fn run_safety(
                     netlist
                         .pins
                         .get(pid)
-                        .filter(|p| !p.is_virtual)
+                        .filter(|p| {
+                            !p.is_virtual
+                                || pin_pads.contains_key(&p.name.to_ascii_uppercase())
+                        })
                         .map(|p| p.name.clone())
                 })
                 .collect();
@@ -3732,13 +3736,13 @@ async fn run_safety(
             let from_file = candidates.iter().find_map(|p| {
                 let content = std::fs::read_to_string(p).ok()?;
                 let pairs = bhdl_pnr::semantic::geometric_pin_adjacency_from_kicad_mod(
-                    &content, &pin_names,
+                    &content, &pin_names, &pin_pads,
                 )?;
                 println!("  footprint geometry: {} ← {}", inst.name, p.display());
                 Some(pairs)
             });
             if let Some(pairs) = from_file.or_else(|| {
-                bhdl_pnr::semantic::geometric_pin_adjacency(&package, &pin_names)
+                bhdl_pnr::semantic::geometric_pin_adjacency(&package, &pin_names, &pin_pads)
             }) {
                 geo_adjacency.insert(inst.name.clone(), pairs);
             }

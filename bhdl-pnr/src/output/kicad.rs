@@ -243,9 +243,20 @@ pub fn export_kicad_pcb_with_fills(
                 }
             }
 
+            // The zone text is built in `zhead` and written once per
+            // outline component further down: a shaped region whose
+            // union rects fall apart into separate pieces ships one
+            // zone per piece.
+            let zbuf_main = std::mem::take(&mut zbuf);
+            // A regioned pour OUTRANKS the whole-layer pour it sits in
+            // (the fill engine already voids the blanket around its
+            // claim). Say so in the file, or a refill inside KiCad
+            // breaks the tie its own way and hands the area to the
+            // blanket. Whole-layer pours keep KiCad's default 0.
+            let prio = if net.plane_region.is_some() { " (priority 1)" } else { "" };
             zbuf.push_str(&format!(
-                "  (zone (net {}) (net_name \"{}\") (layer \"{}\") (hatch edge 0.5)\n",
-                n, net.name, layer_name
+                "  (zone (net {}) (net_name \"{}\") (layer \"{}\") (hatch edge 0.5){}\n",
+                n, net.name, layer_name, prio
             ));
             // Header MUST agree with the shipped fill geometry (the
             // starved_thermal lesson): SOLID for dedicated Power planes
@@ -288,20 +299,33 @@ pub fn export_kicad_pcb_with_fills(
                 } else {
                     None
                 };
-            zbuf.push_str("    (polygon (pts\n");
-            match &poly_boundary {
-                Some(b) => {
-                    for (x, y) in b {
-                        zbuf.push_str(&format!("      (xy {x} {y})\n"));
+            let zhead = std::mem::replace(&mut zbuf, zbuf_main);
+            // Zone OUTLINES, one entry per zone: the outer ring first,
+            // then its holes (KiCad reads every further `polygon` of a
+            // zone as a hole). A shaped region ships the union of its
+            // rects, not their bounding box: the declared zone and the
+            // shipped fill must describe the same copper, or a refill
+            // inside KiCad floods the whole bbox.
+            let zone_outlines: Vec<Vec<Vec<(f64, f64)>>> = match &poly_boundary {
+                Some(b) => vec![vec![b.clone()]],
+                None if !net.plane_region_rects.is_empty() => {
+                    let clipped: Vec<(f64, f64, f64, f64)> = net
+                        .plane_region_rects
+                        .iter()
+                        .map(|&(x0, y0, x1, y1)| {
+                            (x0.max(zx0), y0.max(zy0), x1.min(zx1), y1.min(zy1))
+                        })
+                        .filter(|r| r.2 > r.0 && r.3 > r.1)
+                        .collect();
+                    let u = rect_union_outlines(&clipped);
+                    if u.is_empty() {
+                        vec![vec![vec![(zx0, zy0), (zx1, zy0), (zx1, zy1), (zx0, zy1)]]]
+                    } else {
+                        u
                     }
                 }
-                None => {
-                    for (x, y) in [(zx0, zy0), (zx1, zy0), (zx1, zy1), (zx0, zy1)] {
-                        zbuf.push_str(&format!("      (xy {x} {y})\n"));
-                    }
-                }
-            }
-            zbuf.push_str("    ))\n");
+                None => vec![vec![vec![(zx0, zy0), (zx1, zy0), (zx1, zy1), (zx0, zy1)]]],
+            };
 
             // ONE fractured polygon: KiCad's connectivity treats every
             // saved filled_polygon as its own island (overlapping strips
@@ -467,14 +491,98 @@ pub fn export_kicad_pcb_with_fills(
                 layer: plane_layer,
                 polys: polys.clone(),
             });
-            for pts in &polys {
-                zbuf.push_str(&format!("    (filled_polygon (layer \"{}\") (pts\n", layer_name));
-                for (x, y) in pts {
-                    zbuf.push_str(&format!("      (xy {x} {y})\n"));
+            // A regioned pour on a SIGNAL layer shares the layer with
+            // the blanket pour and with tracks, and the fill above is
+            // only what survives between them: often a small part of
+            // the region rect. Declaring the whole rect would make a
+            // KiCad refill void the blanket around the rect, not
+            // around the copper, and starve blanket pads at its rim.
+            // So the declared outline hugs the copper that ships: the
+            // union of the fill components' bounding boxes.
+            let zone_outlines = if thermal
+                && poly_boundary.is_none()
+                && net.plane_region.is_some()
+                && !polys.is_empty()
+            {
+                // Per fill component and per region rect: the box of
+                // that component's outline points inside that rect. A
+                // long thin fill that snakes through several rects
+                // gets several small boxes, not one box over all of
+                // them.
+                let cells: Vec<(f64, f64, f64, f64)> = if net.plane_region_rects.is_empty() {
+                    vec![(zx0, zy0, zx1, zy1)]
+                } else {
+                    net.plane_region_rects.clone()
+                };
+                let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+                for pts in polys.iter().filter(|pts| pts.len() >= 3) {
+                    for &(cx0, cy0, cx1, cy1) in &cells {
+                        let e = 1e-6;
+                        let b = pts
+                            .iter()
+                            .filter(|p| {
+                                p.0 >= cx0 - e && p.0 <= cx1 + e && p.1 >= cy0 - e && p.1 <= cy1 + e
+                            })
+                            .fold(
+                                (
+                                    f64::INFINITY,
+                                    f64::INFINITY,
+                                    f64::NEG_INFINITY,
+                                    f64::NEG_INFINITY,
+                                ),
+                                |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)),
+                            );
+                        let b = (b.0.max(zx0), b.1.max(zy0), b.2.min(zx1), b.3.min(zy1));
+                        if b.2 > b.0 && b.3 > b.1 {
+                            boxes.push(b);
+                        }
+                    }
                 }
-                zbuf.push_str("    ))\n");
+                let u = rect_union_outlines(&boxes);
+                if u.is_empty() { zone_outlines } else { u }
+            } else {
+                zone_outlines
+            };
+            // Each fill component goes into the zone whose outline holds
+            // it (the first zone when none claims it).
+            let owner_of = |pts: &Vec<(f64, f64)>| -> usize {
+                if zone_outlines.len() < 2 {
+                    return 0;
+                }
+                let k = pts.len().max(1) as f64;
+                let cx = pts.iter().map(|p| p.0).sum::<f64>() / k;
+                let cy = pts.iter().map(|p| p.1).sum::<f64>() / k;
+                let probe = pts.first().copied().unwrap_or((cx, cy));
+                zone_outlines
+                    .iter()
+                    .position(|z| point_in_ring(&z[0], probe.0, probe.1))
+                    .or_else(|| {
+                        zone_outlines.iter().position(|z| point_in_ring(&z[0], cx, cy))
+                    })
+                    .unwrap_or(0)
+            };
+            let owners: Vec<usize> = polys.iter().map(owner_of).collect();
+            for (zi, rings) in zone_outlines.iter().enumerate() {
+                zbuf.push_str(&zhead);
+                for ring in rings {
+                    zbuf.push_str("    (polygon (pts\n");
+                    for (x, y) in ring {
+                        zbuf.push_str(&format!("      (xy {x} {y})\n"));
+                    }
+                    zbuf.push_str("    ))\n");
+                }
+                for (pts, _) in polys.iter().zip(&owners).filter(|(_, &o)| o == zi) {
+                    zbuf.push_str(&format!(
+                        "    (filled_polygon (layer \"{}\") (pts\n",
+                        layer_name
+                    ));
+                    for (x, y) in pts {
+                        zbuf.push_str(&format!("      (xy {x} {y})\n"));
+                    }
+                    zbuf.push_str("    ))\n");
+                }
+                zbuf.push_str("  )\n");
             }
-            zbuf.push_str("  )\n");
 
             // ── DUAL-LAYER GND POUR: fill the ROUTING face too ──
             // The hand-routed demo's GND zone spans BOTH copper faces —
@@ -2455,9 +2563,6 @@ fn kicad_starved_pads(
         inside
     };
     let in_fill = |pt: (f64, f64)| -> bool { polys.iter().any(|p| pip(pt, p)) };
-    let orient = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> f64 {
-        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
-    };
     let mut out: Vec<(f64, f64)> = Vec::new();
     for comp in &board.components {
         let (co, sn) = (comp.theta.cos(), comp.theta.sin());
@@ -2506,41 +2611,23 @@ fn kicad_starved_pads(
                     contour.push((wx, wy));
                 }
             }
-            // Crossings per fill outline.
+            // Crossings per fill outline, counted on the exact rounded
+            // rect (see `outline_crossings`).
             let mut spokes = 0usize;
             for poly in polys {
-                let mut pts: Vec<(f64, f64)> = Vec::new();
-                let m = poly.len();
-                for k in 0..m {
-                    let (a, b) = (poly[k], poly[(k + 1) % m]);
-                    // bbox cull vs contour bbox
-                    for w in 0..contour.len() {
-                        let (c1, c2) =
-                            (contour[w], contour[(w + 1) % contour.len()]);
-                        let o1 = orient(a, b, c1);
-                        let o2 = orient(a, b, c2);
-                        let o3 = orient(c1, c2, a);
-                        let o4 = orient(c1, c2, b);
-                        if o1 * o2 < 0.0 && o3 * o4 < 0.0 {
-                            let t = o3 / (o3 - o4);
-                            let px = a.0 + t * (b.0 - a.0);
-                            let py = a.1 + t * (b.1 - a.1);
-                            if !pts
-                                .iter()
-                                .any(|&(qx2, qy2)| {
-                                    (qx2 - px).hypot(qy2 - py) < 1e-6
-                                })
-                            {
-                                pts.push((px, py));
-                            }
-                        }
-                    }
-                }
-                if pts.len() >= 2 {
-                    spokes += pts.len() / 2;
+                let c = outline_crossings(poly, (gx, gy), (co, sn), ix, iy, cr);
+                if c >= 2 {
+                    spokes += c / 2;
                 }
             }
             if spokes == 0 {
+                log::debug!(
+                    "starved check: pad ({gx:.3},{gy:.3}) layer {layer}: no fill contact (hw {hw:.3} hh {hh:.3} theta {:.3} shape {:?}, {} poly(s) / {} pt(s))",
+                    comp.theta,
+                    pad.shape,
+                    polys.len(),
+                    polys.iter().map(|p| p.len()).sum::<usize>()
+                );
                 continue; // no fill contact — not this test's problem
             }
             if spokes >= 2 {
@@ -2562,6 +2649,9 @@ fn kicad_starved_pads(
                     }
                 }
             }
+            log::debug!(
+                "starved check: pad ({gx:.3},{gy:.3}) layer {layer}: {spokes} fill spoke(s), {track_spokes} track spoke(s)"
+            );
             if spokes + track_spokes < 2 {
                 out.push((gx, gy));
             }
@@ -2570,6 +2660,271 @@ fn kicad_starved_pads(
     out
 }
 
+
+/// How many times the closed outline `poly` crosses the boundary of a
+/// rounded rect: centre `c`, rotation (cos, sin), core half-extents
+/// (ix, iy), corner radius `cr`.
+///
+/// Counted as inside/outside transitions of the outline against the
+/// exact shape, not as segment hits on a polygon drawn around it. The
+/// fill raster and the pad sit on related grids, so a fill edge quite
+/// often runs exactly through a corner of such a polygon; a strict
+/// segment test drops that hit, the pad reads as "one crossing = no
+/// contact", and a pad KiCad calls starved ships unflagged. Points on
+/// the boundary are skipped, so touching and collinear runs never
+/// count, the way KiCad excludes them.
+fn outline_crossings(
+    poly: &[(f64, f64)],
+    c: (f64, f64),
+    rot: (f64, f64),
+    ix: f64,
+    iy: f64,
+    cr: f64,
+) -> usize {
+    const EPS: f64 = 1e-6;
+    let local = |p: (f64, f64)| -> (f64, f64) {
+        let (dx, dy) = (p.0 - c.0, p.1 - c.1);
+        (dx * rot.0 + dy * rot.1, -dx * rot.1 + dy * rot.0)
+    };
+    // Signed distance to the rounded rect boundary (negative inside).
+    let sd = |q: (f64, f64)| -> f64 {
+        let (ax, ay) = (q.0.abs() - ix, q.1.abs() - iy);
+        let outside = ax.max(0.0).hypot(ay.max(0.0));
+        let inside = ax.max(ay).min(0.0);
+        outside + inside - cr
+    };
+    // +1 inside, -1 outside, 0 on the boundary.
+    let class = |d: f64| -> i8 {
+        if d < -EPS {
+            1
+        } else if d > EPS {
+            -1
+        } else {
+            0
+        }
+    };
+    let n = poly.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut flags: Vec<i8> = Vec::with_capacity(n);
+    for k in 0..n {
+        let (a, b) = (local(poly[k]), local(poly[(k + 1) % n]));
+        let (ca, cb) = (class(sd(a)), class(sd(b)));
+        if ca != 0 {
+            flags.push(ca);
+        }
+        // An edge with neither end inside can still cut through: the
+        // shape is convex, so the distance along the edge has a single
+        // minimum, found by ternary search.
+        if ca != 1 && cb != 1 {
+            let reach = ix + iy + cr;
+            let same_side = (a.0 > reach && b.0 > reach)
+                || (a.0 < -reach && b.0 < -reach)
+                || (a.1 > reach && b.1 > reach)
+                || (a.1 < -reach && b.1 < -reach);
+            if !same_side {
+                let at = |t: f64| sd((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+                let (mut lo, mut hi) = (0.0f64, 1.0f64);
+                for _ in 0..60 {
+                    let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+                    if at(m1) < at(m2) {
+                        hi = m2;
+                    } else {
+                        lo = m1;
+                    }
+                }
+                if class(at(0.5 * (lo + hi))) == 1 {
+                    flags.push(1);
+                }
+            }
+        }
+    }
+    let m = flags.len();
+    (0..m).filter(|&k| flags[k] != flags[(k + 1) % m]).count()
+}
+
+/// Even-odd point-in-polygon test on one closed ring.
+fn point_in_ring(ring: &[(f64, f64)], x: f64, y: f64) -> bool {
+    let mut inside = false;
+    let n = ring.len();
+    for i in 0..n {
+        let (x0, y0) = ring[i];
+        let (x1, y1) = ring[(i + 1) % n];
+        if (y0 > y) != (y1 > y) && x < x0 + (y - y0) * (x1 - x0) / (y1 - y0) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Outline of a UNION of axis-aligned rects, as rectilinear rings.
+/// One entry per connected piece of the union: its outer ring first,
+/// then any holes. Pieces that only touch at a corner count as
+/// separate. Rings carry corner vertices only, in a stable order.
+pub(crate) fn rect_union_outlines(
+    rects: &[(f64, f64, f64, f64)],
+) -> Vec<Vec<Vec<(f64, f64)>>> {
+    let mut xs: Vec<f64> = rects.iter().flat_map(|r| [r.0, r.2]).collect();
+    let mut ys: Vec<f64> = rects.iter().flat_map(|r| [r.1, r.3]).collect();
+    for v in [&mut xs, &mut ys] {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    }
+    if xs.len() < 2 || ys.len() < 2 {
+        return Vec::new();
+    }
+    let (nx, ny) = (xs.len() - 1, ys.len() - 1);
+    let mut cell = vec![false; nx * ny];
+    for j in 0..ny {
+        for i in 0..nx {
+            let cx = 0.5 * (xs[i] + xs[i + 1]);
+            let cy = 0.5 * (ys[j] + ys[j + 1]);
+            cell[j * nx + i] = rects
+                .iter()
+                .any(|r| cx > r.0 && cx < r.2 && cy > r.1 && cy < r.3);
+        }
+    }
+    // Edge-connected pieces.
+    let mut comp = vec![usize::MAX; nx * ny];
+    let mut ncomp = 0usize;
+    for start in 0..nx * ny {
+        if !cell[start] || comp[start] != usize::MAX {
+            continue;
+        }
+        let mut stack = vec![start];
+        comp[start] = ncomp;
+        while let Some(c) = stack.pop() {
+            let (i, j) = (c % nx, c / nx);
+            let mut visit = |k: usize| {
+                if cell[k] && comp[k] == usize::MAX {
+                    comp[k] = ncomp;
+                    stack.push(k);
+                }
+            };
+            if i > 0 {
+                visit(c - 1);
+            }
+            if i + 1 < nx {
+                visit(c + 1);
+            }
+            if j > 0 {
+                visit(c - nx);
+            }
+            if j + 1 < ny {
+                visit(c + nx);
+            }
+        }
+        ncomp += 1;
+    }
+    let at = |i: isize, j: isize| -> usize {
+        if i < 0 || j < 0 || i >= nx as isize || j >= ny as isize {
+            usize::MAX
+        } else {
+            comp[j as usize * nx + i as usize]
+        }
+    };
+    let mut out: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+    for k in 0..ncomp {
+        // Directed boundary edges on the vertex lattice, the piece on
+        // the LEFT of travel (y down: outer rings run clockwise on
+        // screen, holes the other way).
+        let mut edges: Vec<((usize, usize), (usize, usize))> = Vec::new();
+        for j in 0..ny as isize {
+            for i in 0..nx as isize {
+                if at(i, j) != k {
+                    continue;
+                }
+                let (iu, ju) = (i as usize, j as usize);
+                if at(i, j - 1) != k {
+                    edges.push(((iu, ju), (iu + 1, ju)));
+                }
+                if at(i + 1, j) != k {
+                    edges.push(((iu + 1, ju), (iu + 1, ju + 1)));
+                }
+                if at(i, j + 1) != k {
+                    edges.push(((iu + 1, ju + 1), (iu, ju + 1)));
+                }
+                if at(i - 1, j) != k {
+                    edges.push(((iu, ju + 1), (iu, ju)));
+                }
+            }
+        }
+        let mut used = vec![false; edges.len()];
+        let mut from: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (ei, e) in edges.iter().enumerate() {
+            from.entry(e.0).or_default().push(ei);
+        }
+        let mut outer: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut holes: Vec<Vec<(f64, f64)>> = Vec::new();
+        for e0 in 0..edges.len() {
+            if used[e0] {
+                continue;
+            }
+            let mut ring: Vec<(usize, usize)> = Vec::new();
+            let mut e = e0;
+            loop {
+                used[e] = true;
+                ring.push(edges[e].0);
+                let (a, b) = edges[e];
+                let dir = (b.0 as isize - a.0 as isize, b.1 as isize - a.1 as isize);
+                // At a corner-touch vertex two edges leave: take the
+                // turn that stays with the same cell (the right turn
+                // on screen for this winding), so rings never cross.
+                let next = from.get(&b).and_then(|c| {
+                    c.iter()
+                        .copied()
+                        .filter(|&x| !used[x] || x == e0)
+                        .max_by_key(|&x| {
+                            let d = (
+                                edges[x].1 .0 as isize - b.0 as isize,
+                                edges[x].1 .1 as isize - b.1 as isize,
+                            );
+                            dir.0 * d.1 - dir.1 * d.0
+                        })
+                });
+                match next {
+                    Some(x) if x != e0 => e = x,
+                    _ => break,
+                }
+            }
+            // Corner vertices only.
+            let m = ring.len();
+            let pts: Vec<(f64, f64)> = (0..m)
+                .filter(|&q| {
+                    let p = ring[(q + m - 1) % m];
+                    let c = ring[q];
+                    let n = ring[(q + 1) % m];
+                    !((p.0 == c.0 && c.0 == n.0) || (p.1 == c.1 && c.1 == n.1))
+                })
+                .map(|q| (xs[ring[q].0], ys[ring[q].1]))
+                .collect();
+            if pts.len() < 4 {
+                continue;
+            }
+            let area2: f64 = (0..pts.len())
+                .map(|q| {
+                    let (x0, y0) = pts[q];
+                    let (x1, y1) = pts[(q + 1) % pts.len()];
+                    x0 * y1 - x1 * y0
+                })
+                .sum();
+            if area2 > 0.0 {
+                outer.push(pts);
+            } else {
+                holes.push(pts);
+            }
+        }
+        // One edge-connected piece has exactly one outer ring.
+        if let Some(o) = outer.into_iter().next() {
+            let mut rings = vec![o];
+            rings.extend(holes);
+            out.push(rings);
+        }
+    }
+    out
+}
 
 /// Region membership for a regioned pour: the union of its
 /// placement-aware shape rects when present, else the single
@@ -3305,6 +3660,79 @@ pub(crate) fn plane_swallows(
 
 #[cfg(test)]
 mod union_tests {
+    fn ring_area(r: &[(f64, f64)]) -> f64 {
+        (0..r.len())
+            .map(|q| {
+                let (x0, y0) = r[q];
+                let (x1, y1) = r[(q + 1) % r.len()];
+                x0 * y1 - x1 * y0
+            })
+            .sum::<f64>()
+            / 2.0
+    }
+
+    #[test]
+    fn outline_crossings_counts_an_edge_through_a_corner_point() {
+        // A 0.3 mm bar reaching in from the east; its upper edge runs
+        // exactly along y = +iy, through the point where the straight
+        // side of the test outline meets its corner arc.
+        let (ix, iy, cr) = (0.925, 0.25, 0.15);
+        let bar = vec![(0.7, -0.05), (1.2, -0.05), (1.2, 0.25), (0.8, 0.25), (0.8, 0.1), (0.7, 0.1)];
+        assert_eq!(super::outline_crossings(&bar, (0.0, 0.0), (1.0, 0.0), ix, iy, cr), 2);
+        // The same bar seen by a pad turned a quarter turn and moved.
+        let turned: Vec<(f64, f64)> = bar.iter().map(|&(x, y)| (10.0 - y, 20.0 + x)).collect();
+        assert_eq!(
+            super::outline_crossings(&turned, (10.0, 20.0), (0.0, 1.0), ix, iy, cr),
+            2
+        );
+    }
+
+    #[test]
+    fn outline_crossings_ignores_touching_and_counts_pass_through() {
+        let (ix, iy, cr) = (0.925, 0.25, 0.15);
+        // Runs along the outside of the east side without entering.
+        let touch = vec![(1.075, -1.0), (2.0, -1.0), (2.0, 1.0), (1.075, 1.0)];
+        assert_eq!(super::outline_crossings(&touch, (0.0, 0.0), (1.0, 0.0), ix, iy, cr), 0);
+        // A long strip across the whole pad: in on one side, out on the
+        // other, twice (both long edges), with no vertex inside.
+        let strip = vec![(-3.0, -0.1), (3.0, -0.1), (3.0, 0.1), (-3.0, 0.1)];
+        assert_eq!(super::outline_crossings(&strip, (0.0, 0.0), (1.0, 0.0), ix, iy, cr), 4);
+        // Far away.
+        let far = vec![(5.0, 5.0), (6.0, 5.0), (6.0, 6.0)];
+        assert_eq!(super::outline_crossings(&far, (0.0, 0.0), (1.0, 0.0), ix, iy, cr), 0);
+    }
+
+    #[test]
+    fn rect_union_outline_follows_the_real_shape() {
+        // An L: two overlapping rects, 10x4 and 4x10, sharing a 4x4 corner.
+        let u = super::rect_union_outlines(&[(0.0, 0.0, 10.0, 4.0), (0.0, 0.0, 4.0, 10.0)]);
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].len(), 1, "no holes");
+        assert_eq!(u[0][0].len(), 6, "an L has six corners");
+        assert!((ring_area(&u[0][0]) - 64.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rect_union_outline_splits_pieces_and_keeps_holes() {
+        // A square frame made of four bars (one hole) plus a far rect.
+        let u = super::rect_union_outlines(&[
+            (0.0, 0.0, 10.0, 2.0),
+            (0.0, 8.0, 10.0, 10.0),
+            (0.0, 0.0, 2.0, 10.0),
+            (8.0, 0.0, 10.0, 10.0),
+            (20.0, 0.0, 23.0, 3.0),
+        ]);
+        assert_eq!(u.len(), 2);
+        let frame = u.iter().find(|z| z.len() == 2).expect("frame with a hole");
+        assert!((ring_area(&frame[0]) - 100.0).abs() < 1e-9);
+        assert!((ring_area(&frame[1]) + 36.0).abs() < 1e-9, "hole winds the other way");
+        let lone = u.iter().find(|z| z.len() == 1).expect("separate piece");
+        assert!((ring_area(&lone[0]) - 9.0).abs() < 1e-9);
+        // Corner-touching squares are two pieces, not one pinched ring.
+        let d = super::rect_union_outlines(&[(0.0, 0.0, 1.0, 1.0), (1.0, 1.0, 2.0, 2.0)]);
+        assert_eq!(d.len(), 2);
+    }
+
     use super::*;
 
 

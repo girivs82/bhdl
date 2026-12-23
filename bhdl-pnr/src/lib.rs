@@ -1225,6 +1225,93 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     } else {
         Vec::new()
     };
+    // SATELLITES (BHDL_PNR_SATELLITES=1): a functional group with a
+    // parent part was laid out at init with every child beside the
+    // parent pin it serves. Hold that arrangement as one rigid body
+    // through the solve, so the optimizer moves the group and cannot
+    // pull the children away from their pins. Their rotation is held
+    // too. Skipped when sibling blocks are already rigid (the two
+    // would fight) and for groups with any fixed or pinned member.
+    // A certified channel column is one block of furniture: its parts
+    // are frozen and its copper is laid back down at routing time. To
+    // everything still free it is occupied ground, gaps included, the
+    // way a person keeps the master section out of the channel
+    // strips. Declare each column's footprint (member bodies plus its
+    // copper) as a parts-only keep-out, so the density solve, the
+    // legalizer and every legality check steer free parts around it
+    // from the start. Routing is not restricted.
+    for ch in &stamped_channels {
+        for (k, grp) in ch.groups.iter().enumerate() {
+            if !ch.frozen[k] {
+                continue;
+            }
+            let mut bb = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let mut grow = |x0: f64, y0: f64, x1: f64, y1: f64| {
+                bb = (bb.0.min(x0), bb.1.min(y0), bb.2.max(x1), bb.3.max(y1));
+            };
+            for &ci in grp {
+                let (cx, cy, hw, hh) = board.components[ci].envelope();
+                grow(cx - hw, cy - hh, cx + hw, cy + hh);
+            }
+            let (ex, ey) = ch.expect[k];
+            for (_, r) in &ch.routes {
+                for sg in &r.segments {
+                    let h = sg.width_mm / 2.0;
+                    grow(
+                        sg.start.0.min(sg.end.0) + ex - h,
+                        sg.start.1.min(sg.end.1) + ey - h,
+                        sg.start.0.max(sg.end.0) + ex + h,
+                        sg.start.1.max(sg.end.1) + ey + h,
+                    );
+                }
+            }
+            if bb.2 > bb.0 && bb.3 > bb.1 {
+                debug!(
+                    "channel column keep-out: ({:.1},{:.1})-({:.1},{:.1})",
+                    bb.0, bb.1, bb.2, bb.3
+                );
+                board.config.keepout_zones.push(crate::types::KeepoutZone {
+                    shape: crate::types::ZoneShape::Rectangle {
+                        x: bb.0,
+                        y: bb.1,
+                        w: bb.2 - bb.0,
+                        h: bb.3 - bb.1,
+                    },
+                    applies_to: crate::types::KeepoutTarget::ComponentsOnly,
+                });
+            }
+        }
+    }
+    let mut rigid_groups = rigid_groups;
+    let mut theta_held = vec![false; board.components.len()];
+    if rigid_groups.is_empty() && std::env::var("BHDL_PNR_SATELLITES").is_ok() {
+        let idx_of: std::collections::BTreeMap<ComponentId, usize> =
+            board.components.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        for g in &board.groups {
+            let Some(leader) = g.parent.and_then(|p| idx_of.get(&p).copied()) else { continue };
+            let mut ids: Vec<usize> = g.members.iter().filter_map(|m| idx_of.get(m).copied()).collect();
+            if !ids.contains(&leader) {
+                ids.push(leader);
+            }
+            if ids.len() < 2 || ids.iter().any(|&ci| !board.components[ci].placement.is_free()) {
+                continue;
+            }
+            let (lx, ly) = (board.components[leader].x, board.components[leader].y);
+            for &ci in &ids {
+                theta_held[ci] = true;
+            }
+            rigid_groups.push((
+                leader,
+                ids.iter()
+                    .map(|&ci| (ci, board.components[ci].x - lx, board.components[ci].y - ly))
+                    .collect(),
+            ));
+        }
+        if !rigid_groups.is_empty() {
+            info!("satellites: {} group(s) held rigid around their parent part", rigid_groups.len());
+        }
+    }
+    let rigid_groups = rigid_groups;
 
     if !mirror_classes.is_empty() {
         // INIT-STAMP: replicate the reference sibling's INITIAL layout
@@ -1410,6 +1497,11 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             for &(ci, ..) in members {
                 forces.dx[ci] = fx;
                 forces.dy[ci] = fy;
+            }
+        }
+        for (ci, held) in theta_held.iter().enumerate() {
+            if *held {
+                forces.d_theta[ci] = 0.0;
             }
         }
 
@@ -1626,7 +1718,11 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
 
     // 4. Legalization
     info!("Legalizing placement...");
-    if rigid_groups.is_empty() {
+    // SATELLITES groups were rigid through the solve only: a group
+    // need not fit the board as one body (a chip with parts on two
+    // sides can be wider than a small board), so each part is
+    // legalized on its own from its place beside its pin.
+    if rigid_groups.is_empty() || theta_held.iter().any(|&h| h) {
         legalization::legalize(&mut board, 0.1);
     } else {
         let blocks: Vec<Vec<(usize, f64, f64)>> =
@@ -1652,8 +1748,171 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         info!("Detailed placement: HPWL {:.1} -> {:.1}mm ({:.1}%)",
             wl0, wl1, (wl0 - wl1) / wl0 * 100.0);
     }
+    // 4.6 Alignment (BHDL_PNR_ALIGN=1): free parts join a near
+    // neighbour's centre line, so the placement reads as rows and
+    // columns. Rigid block members stay where their block put them.
+    if std::env::var("BHDL_PNR_ALIGN").is_ok() {
+        let mut movable = vec![true; board.components.len()];
+        for (ci, _) in &rigid_restore {
+            movable[*ci] = false;
+        }
+        let wl0 = placement::analytical::compute_hpwl(&board);
+        let moved = placement::align::align(&mut board, &movable);
+        if moved > 0 {
+            info!(
+                "Alignment: {} part(s) lined up, HPWL {:.1} -> {:.1}mm",
+                moved,
+                wl0,
+                placement::analytical::compute_hpwl(&board)
+            );
+        }
+    }
     for (ci, orig) in rigid_restore {
         board.components[ci].placement = orig;
+    }
+
+    // 4.65 Channel copper is furniture: a certified channel column
+    // carries its copper with it, and that copper is laid down again
+    // at routing time. The placer and legalizer above only see part
+    // bodies, so a free part could settle in a gap of the column right
+    // on top of a copied track; the checker then threw the copied
+    // route away and the general router rebuilt it by hand (mixer:
+    // 8 of 73 copied nets). Move such a part to the nearest legal
+    // spot whose pads clear the column copper.
+    if !stamped_channels.is_empty() {
+        let n_layers = board.layer_stack.layers.len();
+        let clearance = board.config.min_spacing_mm;
+        let via_r = board.layer_stack.via.pad_mm / 2.0;
+        // Channel copper in board coords: (layer, a, b, half width);
+        // vias as (x, y) through barrels.
+        let mut segs: Vec<(usize, (f64, f64), (f64, f64), f64)> = Vec::new();
+        let mut vias: Vec<(f64, f64)> = Vec::new();
+        let mut member = vec![false; board.components.len()];
+        for ch in &stamped_channels {
+            for (k, grp) in ch.groups.iter().enumerate() {
+                for &ci in grp {
+                    member[ci] = true;
+                }
+                if !ch.frozen[k] {
+                    continue;
+                }
+                let (ex, ey) = ch.expect[k];
+                for (_, r) in &ch.routes {
+                    for sg in &r.segments {
+                        segs.push((
+                            sg.layer,
+                            (sg.start.0 + ex, sg.start.1 + ey),
+                            (sg.end.0 + ex, sg.end.1 + ey),
+                            sg.width_mm / 2.0,
+                        ));
+                    }
+                    for v in &r.vias {
+                        vias.push((v.x + ex, v.y + ey));
+                    }
+                }
+            }
+        }
+        // Does part `k`, as placed, put a pad too close to channel copper?
+        let fouls = |board: &Board, k: usize| -> bool {
+            let comp = &board.components[k];
+            let (cos_t, sin_t) = (comp.theta.cos(), comp.theta.sin());
+            let quarter =
+                ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2);
+            for pin in &comp.pins {
+                if pin.unplaced {
+                    continue;
+                }
+                let gx = comp.x + pin.dx * cos_t - pin.dy * sin_t;
+                let gy = comp.y + pin.dx * sin_t + pin.dy * cos_t;
+                let (pw, ph, thru) = match &pin.pad {
+                    Some(p) => (p.width_mm, p.height_mm, p.drill_mm.is_some()),
+                    None => (0.5, 0.5, false),
+                };
+                let (pw, ph) = if quarter == 1 { (ph, pw) } else { (pw, ph) };
+                let (x0, y0, x1, y1) =
+                    (gx - pw / 2.0, gy - ph / 2.0, gx + pw / 2.0, gy + ph / 2.0);
+                let on = |layer: usize| {
+                    thru || (layer == 0 && matches!(comp.side, BoardSide::Top))
+                        || (layer + 1 == n_layers && matches!(comp.side, BoardSide::Bottom))
+                };
+                for &(layer, a, b, hw) in &segs {
+                    if on(layer)
+                        && geom::segment_rect_dist(a, b, x0, y0, x1, y1) < hw + clearance
+                    {
+                        return true;
+                    }
+                }
+                for &(vx, vy) in &vias {
+                    if geom::segment_rect_dist((vx, vy), (vx, vy), x0, y0, x1, y1)
+                        < via_r + clearance
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let mut moved = 0usize;
+        let mut stuck = 0usize;
+        for k in 0..board.components.len() {
+            if member[k] || !board.components[k].placement.is_free() || !fouls(&board, k) {
+                continue;
+            }
+            let (ox, oy, ot) = (
+                board.components[k].x,
+                board.components[k].y,
+                board.components[k].theta,
+            );
+            // Rings of growing radius, nearest first. The part keeps
+            // its rotation when any spot within reach takes it that
+            // way; only then are the other quarter turns tried.
+            let step = 0.25f64;
+            let mut found = false;
+            'search: for turn in 0..4 {
+                board.components[k].theta = ot + turn as f64 * std::f64::consts::FRAC_PI_2;
+                for ring in 0..=160i64 {
+                    if ring == 0 && turn == 0 {
+                        continue;
+                    }
+                    let mut best: Option<(f64, f64, f64)> = None;
+                    for i in -ring..=ring {
+                        for j in -ring..=ring {
+                            if i.abs().max(j.abs()) != ring {
+                                continue;
+                            }
+                            let (dx, dy) = (i as f64 * step, j as f64 * step);
+                            board.components[k].x = ox + dx;
+                            board.components[k].y = oy + dy;
+                            if placement::detailed::is_legal(&board, k) && !fouls(&board, k) {
+                                let d = dx * dx + dy * dy;
+                                if best.map_or(true, |b| d < b.2 - 1e-12) {
+                                    best = Some((ox + dx, oy + dy, d));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((x, y, _)) = best {
+                        board.components[k].x = x;
+                        board.components[k].y = y;
+                        found = true;
+                        break 'search;
+                    }
+                }
+            }
+            if found {
+                moved += 1;
+            } else {
+                board.components[k].x = ox;
+                board.components[k].y = oy;
+                board.components[k].theta = ot;
+                stuck += 1;
+            }
+        }
+        if moved + stuck > 0 {
+            info!(
+                "channel copper: {moved} free part(s) moved off copied channel tracks, {stuck} left in place (no legal spot within 40mm)"
+            );
+        }
     }
 
     // 4.7 Split-plane regions: several rails can share one Power layer;
@@ -2599,6 +2858,50 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     info!("Routing complete: {} pass1, {} pass2",
         routed_pass1, final_routes.iter().filter(|r| !r.is_empty()).count() - routed_pass1);
 
+    // 5.3. ALTERNATIVE BACKEND (BHDL_PNR_ROUTER=octo): the octilinear
+    // negotiating router redraws every ordinary signal net on the
+    // empty board. Copper that is already committed for other reasons
+    // (certified channel stamps, plane fanout drops) stays, and every
+    // later pass (completion, plane drops, validation, pour repair)
+    // runs on its result unchanged.
+    if routing::octo::enabled() {
+        let wanted: Vec<bool> = board
+            .nets
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                // A pour on a signal layer is routed too: the router
+                // models the fill, joins what the fill cannot reach
+                // and re-joins pads its own tracks cut off. Nets on a
+                // dedicated plane layer keep the via-drop machinery.
+                let pour = n
+                    .plane_layer
+                    .and_then(|pl| board.layer_stack.layers.get(pl))
+                    .map(|l| l.kind == crate::types::LayerKind::Signal);
+                let routed = match pour {
+                    None => true,
+                    Some(on_signal) => on_signal && std::env::var("BHDL_PNR_OCTO_NO_POURS").is_err(),
+                };
+                n.pins.len() >= 2 && routed && !stamped_idx.contains(&i)
+            })
+            .collect();
+        let kept: Vec<Route> = final_routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| if wanted[i] { Route::empty(r.net_id) } else { r.clone() })
+            .collect();
+        match routing::octo::route_board(&board, &kept, &wanted) {
+            Ok(new_routes) => {
+                for (i, r) in new_routes.into_iter().enumerate() {
+                    if wanted[i] {
+                        final_routes[i] = r;
+                    }
+                }
+            }
+            Err(e) => log::warn!("octo router: board could not be read back ({e}); keeping the default routes"),
+        }
+    }
+
     // 5.4. COMPLETION: pass 1 is via-less and pass 2 only takes nets
     // with NO copper — a net that reached some sinks on the pin layer
     // but has a sink unreachable without vias (a back-side pad) stays
@@ -2662,8 +2965,12 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                         if on_via {
                             continue;
                         }
+                        // Same layer only: a copy of this track on
+                        // the other face does not hold its end (the
+                        // checker and KiCad both judge per layer).
                         let attached = r.segments.iter().enumerate().any(|(sj, s2)| {
                             sj != si
+                                && s2.layer == sg.layer
                                 && geom::point_segment_dist(pt, s2.start, s2.end)
                                     < s2.width_mm / 2.0 + 0.01
                         });
@@ -2682,6 +2989,14 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                 }
             }
             if pruned_here > 0 {
+                // A via that no remaining track reaches went with its stub.
+                let segs = &r.segments;
+                r.vias.retain(|v| {
+                    segs.iter().any(|sg| {
+                        (sg.start.0 - v.x).hypot(sg.start.1 - v.y) < 0.4
+                            || (sg.end.0 - v.x).hypot(sg.end.1 - v.y) < 0.4
+                    })
+                });
                 r.path_spans.clear();
                 r.path_parents.clear();
                 r.via_spans.clear();
@@ -3084,6 +3399,9 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         debug_check_foreign_pads(&board, &final_routes, "final");
     }
     let mut drc_violations = legalization::check_drc(&board, &final_routes);
+    for v in &drc_violations {
+        debug!("drc: {:?} at ({:.2}, {:.2}): {}", v.kind, v.location.0, v.location.1, v.description);
+    }
 
     // 7. Metrics
     let hpwl = analytical::compute_hpwl(&board);
@@ -15566,14 +15884,32 @@ fn plane_drop_iteration(
         let mut vi = 0;
         while vi < r.vias.len() {
             let v = &r.vias[vi];
-            let swallowed = output::kicad::plane_swallows(
-                board,
-                &holes,
-                v.x,
-                v.y,
-                via_r,
-                board.nets[i].plane_region,
-            );
+            // A via that joins this net's own tracks on two layers is
+            // ordinary routing (the octo backend routes pour nets with
+            // tracks), not a drop: it does not need plane contact, and
+            // removing it would leave both tracks dangling. A drop has
+            // track on one layer only.
+            let mut track_layers: Vec<usize> = r
+                .segments
+                .iter()
+                .filter(|sg| {
+                    [sg.start, sg.end]
+                        .iter()
+                        .any(|e| (e.0 - v.x).hypot(e.1 - v.y) < 0.01)
+                })
+                .map(|sg| sg.layer)
+                .collect();
+            track_layers.sort_unstable();
+            track_layers.dedup();
+            let swallowed = track_layers.len() < 2
+                && output::kicad::plane_swallows(
+                    board,
+                    &holes,
+                    v.x,
+                    v.y,
+                    via_r,
+                    board.nets[i].plane_region,
+                );
             if swallowed {
                 banned.push((v.x, v.y));
                 log::warn!(
@@ -16596,8 +16932,13 @@ fn validate_and_rip(
                 });
             }
         }
+        // A drilled pad (on both outer faces) has copper on every layer,
+        // which is how the exporter writes it (`*.Cu`): an inner-layer
+        // track may end on it, and must clear it when it is foreign.
         let pad_on_layer = |p: &PadRect, layer: usize| -> bool {
-            (layer == 0 && p.layer_top) || (layer == n_layers - 1 && p.layer_bot)
+            (p.layer_top && p.layer_bot)
+                || (layer == 0 && p.layer_top)
+                || (layer == n_layers - 1 && p.layer_bot)
         };
         // Exact segment-to-pad distance on the EXPORTED shape: a
         // roundrect/oval is the Minkowski sum of the corner-inset rect

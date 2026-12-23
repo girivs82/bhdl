@@ -72,6 +72,11 @@ entity FT232RL(part_no: string = "FT232RL") {
         RX = RXD;   // chip-in,  receives line from host's TX
     }
 
+    // PINOUT: package pad of every pin, from the (pin N) notes on
+    // the declarations above. The layout engine pairs pins to pads
+    // by this table; declaration order (by port) is not pad order.
+    attribute pin_pads = "TXD=1,DTR_N=2,RTS_N=3,VCCIO=4,RXD=5,RI_N=6,GND1=7,NC1=8,DSR_N=9,DCD_N=10,CTS_N=11,CBUS4=12,CBUS2=13,CBUS3=14,USBDP=15,USBDM=16,V3OUT=17,GND2=18,RESET_N=19,VCC=20,GND3=21,CBUS1=22,CBUS0=23,NC2=24,AGND=25,TEST=26,OSCI=27,OSCO=28";
+
     attribute component_class = "usb-uart-bridge";
     attribute family          = "FTDI FT232";
     attribute usb             = "USB 2.0 device";
