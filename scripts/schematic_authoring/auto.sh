@@ -1,5 +1,5 @@
 #!/bin/sh
-# Lay a board out with auto_layout.py (no model, no hand work), check it and
+# Lay a board out automatically (no model, no hand work), check it and
 # render it. The board's own <board>.bhdl.sch.json is not touched.
 #
 #   scripts/schematic_authoring/auto.sh <board> [circuit dir]
@@ -17,11 +17,10 @@ src="$dir/$board.bhdl"
 out=tests/scratch/auto
 mkdir -p "$out"
 rm -f "$out/$board"_*.svg "$out/$board"_*.png
-$cli "$src" visualize -o "$out/$board.html" --brief "$out/$board.brief.json" > "$out/$board.log" 2>&1 || { tail -5 "$out/$board.log"; exit 1; }
-PYTHONPATH="$here" PYTHONDONTWRITEBYTECODE=1 python3 "$here/auto_layout.py" "$out/$board.brief.json" "$out/$board.sch.json"
 status=0
-$cli "$src" visualize -o "$out/$board.html" --layout "$out/$board.sch.json" --drawn "$out/$board.svg" > "$out/$board.log" 2>&1 || status=$?
+$cli "$src" visualize -o "$out/$board.html" --drawn "$out/$board.svg" --auto-layout --save-layout "$out/$board.sch.json" > "$out/$board.log" 2>&1 || status=$?
 grep -E "^ +(warning: sheet|error: )|drawn schematic:" "$out/$board.log" | cut -c1-230 | head -${MAXLINES:-40} || tail -5 "$out/$board.log"
+git checkout -q -- 'tests/*.refdes' 2>/dev/null || true
 if node -e "require('playwright')" 2>/dev/null; then
     node "$here/render_png.js" "$out/$board"_*.svg
 fi

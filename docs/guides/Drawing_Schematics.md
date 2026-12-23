@@ -90,11 +90,23 @@ Each script reproduces the checked-in layout byte for byte.
 ## A first draft without anyone drawing
 
 ```sh
-scripts/schematic_authoring/auto.sh <board>
+bhdl board.bhdl visualize --drawn out/board.svg
 ```
 
-`auto_layout.py` lays a board out from its brief with no model and no hand
-work, into `tests/scratch/auto/`. Its rules:
+A board that has no `<board>.bhdl.sch.json` is laid out automatically:
+fixed drawing rules, no model and no hand work
+(`bhdl-schematic/src/drawn/auto.rs`). The result goes through the same
+checker as an authored layout. Two options go with it:
+
+- `--save-layout board.bhdl.sch.json` writes the automatic layout as a
+  layout file. Saved beside the board it becomes the board's layout: edit
+  it, and later runs use it instead of laying out again.
+- `--auto-layout` lays out automatically even when a layout file exists.
+
+`scripts/schematic_authoring/auto.sh <board>` does this for a board in
+`tests/circuits/realistic` and renders PNGs into `tests/scratch/auto/`.
+
+The rules:
 
 - Every part with three or more pins is an anchor. A transistor or an
   op-amp unit is drawn with its stdlib symbol (the brief lists each
@@ -130,9 +142,7 @@ The result verifies and reads correctly pin by pin, but it does not show
 the board's structure as well as a drawn layout does: links between two
 large ICs and nets that visit three or more parts are labels, and the
 overview is a bus diagram, not a signal-flow drawing. Use it as a
-starting point or a fallback, not as the finished drawing. It is a
-prototype in Python; the checker and renderer it relies on are the real
-ones.
+starting point or a fallback, not as the finished drawing.
 
 ## When the board changes
 

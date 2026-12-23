@@ -311,8 +311,19 @@ enum Commands {
         /// Write the drawn sheets here: one SVG per sheet
         /// (`<stem>_<n>.svg`) plus `<stem>.html` holding all of them.
         /// Exits non-zero when the drawing does not match the netlist.
+        /// A board with no layout file is laid out automatically.
         #[arg(long, value_name = "SVG")]
         drawn: Option<PathBuf>,
+
+        /// With --drawn: lay the board out automatically even when it has
+        /// a layout file.
+        #[arg(long)]
+        auto_layout: bool,
+
+        /// With --drawn: write the automatic layout here as a layout file,
+        /// a starting point to edit by hand.
+        #[arg(long, value_name = "JSON")]
+        save_layout: Option<PathBuf>,
     },
     
     /// Run SPICE analysis
@@ -809,8 +820,8 @@ async fn main() -> Result<()> {
             run_safety(&source_file, &input_content, &cli.input, cli.no_elaborate, baseline, update_baseline, json, fmeda, report).await?;
         }
         
-        Some(Commands::Visualize { output, json, svg_v4, binder, brief, layout, drawn }) => {
-            let drawn_opts = DrawnOpts { brief, layout, drawn };
+        Some(Commands::Visualize { output, json, svg_v4, binder, brief, layout, drawn, auto_layout, save_layout }) => {
+            let drawn_opts = DrawnOpts { brief, layout, drawn, auto_layout, save_layout };
             run_visualization(&source_file, &input_content, output, json, &cli.input, svg_v4.as_deref(), binder.as_deref(), cli.no_elaborate, &drawn_opts).await?;
         }
         
@@ -4879,6 +4890,8 @@ struct DrawnOpts {
     brief: Option<PathBuf>,
     layout: Option<PathBuf>,
     drawn: Option<PathBuf>,
+    auto_layout: bool,
+    save_layout: Option<PathBuf>,
 }
 
 /// Authored schematic: emit the brief, and/or resolve + verify + render a
@@ -4911,8 +4924,8 @@ fn run_drawn(
         );
     }
     let Some(out) = &opts.drawn else {
-        if opts.layout.is_some() {
-            anyhow::bail!("--layout needs --drawn <SVG> to say where the sheets go");
+        if opts.layout.is_some() || opts.auto_layout || opts.save_layout.is_some() {
+            anyhow::bail!("--layout, --auto-layout and --save-layout need --drawn <SVG> to say where the sheets go");
         }
         return Ok(());
     };
@@ -4921,10 +4934,29 @@ fn run_drawn(
         p.push(".sch.json");
         PathBuf::from(p)
     });
-    let text = fs::read_to_string(&layout_path)
-        .map_err(|e| anyhow::anyhow!("cannot read layout {}: {e}", layout_path.display()))?;
-    let layout: bhdl_schematic::drawn::DrawnLayout = serde_json::from_str(&text)
-        .map_err(|e| anyhow::anyhow!("layout {}: {e}", layout_path.display()))?;
+    // An authored layout wins. Without one (or when asked), the board is
+    // laid out by rule; either way the drawing is checked below.
+    let automatic = opts.auto_layout || (opts.layout.is_none() && !layout_path.exists());
+    if opts.auto_layout && opts.layout.is_some() {
+        anyhow::bail!("--layout and --auto-layout cannot be used together");
+    }
+    if opts.save_layout.is_some() && !automatic {
+        anyhow::bail!("--save-layout writes the automatic layout, but {} exists; add --auto-layout", layout_path.display());
+    }
+    let layout: bhdl_schematic::drawn::DrawnLayout = if automatic {
+        let why = if opts.auto_layout { "--auto-layout" } else { "no layout file" };
+        println!("  {} {why}: laying the board out automatically", "→".cyan());
+        let layout = bhdl_schematic::drawn::auto_layout(&view);
+        if let Some(path) = &opts.save_layout {
+            fs::write(path, serde_json::to_string_pretty(&layout)?)?;
+            println!("    {} layout saved: {}", "→".cyan(), path.display());
+        }
+        layout
+    } else {
+        let text = fs::read_to_string(&layout_path)
+            .map_err(|e| anyhow::anyhow!("cannot read layout {}: {e}", layout_path.display()))?;
+        serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("layout {}: {e}", layout_path.display()))?
+    };
     let doc = bhdl_schematic::drawn::resolve(&layout, &view, &library);
     let sheets = bhdl_schematic::drawn::render(&doc);
     let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| board.clone());

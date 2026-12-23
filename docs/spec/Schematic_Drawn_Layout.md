@@ -67,6 +67,12 @@ library symbol is a shape (not a box) also carries `shapes`: one entry per
 drawable unit with each pin's offset from the placement point, in grid
 units, so a layout can be computed without knowing the symbol library.
 
+Without a layout file, step 3 lays the board out automatically
+(`drawn::auto_layout`: fixed rules, no model) and checks the result the
+same way. `--save-layout <file>` writes that layout out as a starting point
+for an author; `--auto-layout` ignores an existing layout file. The rules
+are listed in `docs/guides/Drawing_Schematics.md`.
+
 The intended author is a coding agent run on demand (it can read the
 brief, write the file, run step 3 and look at the result), not an API call
 from inside the compiler.
