@@ -1,0 +1,125 @@
+# Drawing a board's schematic
+
+A BHDL schematic that reads like an engineer drew it is **authored**: a
+person or a coding agent decides where the parts go and writes that down in
+`<board>.bhdl.sch.json`. BHDL owns the symbols and the pin geometry, redraws
+the sheet deterministically, and checks the ink against the netlist. A
+drawing that is wired wrongly cannot pass.
+
+This guide is the workflow. The file format is
+[`docs/spec/Schematic_Drawn_Layout.md`](../spec/Schematic_Drawn_Layout.md).
+
+## The loop
+
+```sh
+scripts/schematic_authoring/draw.sh <board>          # board in tests/circuits/realistic
+scripts/schematic_authoring/draw.sh <board> <dir>    # board elsewhere
+```
+
+1. **Get the brief.** With no layout yet, `draw.sh` writes
+   `tests/scratch/drawn/<board>.brief.json`: every part with its refdes,
+   entity, value, pins and the net on each pin, and every net with its pins.
+   Nothing else is needed to know what must be drawn.
+2. **Plan the sheets.** Group parts by function, the way the block diagram
+   would: input protection, each supply rail, the processor and its ports,
+   connectors. One function per sheet or per titled box. Note what repeats
+   (a buck stage, a decoupling capacitor, an LED with its resistor): those
+   become templates.
+3. **Write `scripts/schematic_authoring/<board>.py`.** It builds `Sheet`
+   objects with `sch_author.py` and calls `write(...)`. Place the main IC
+   of a group first, then the parts around it, then the wires.
+4. **Run `draw.sh <board>`.** It rewrites the layout, runs the checker and
+   prints the verdict with every error and warning.
+5. **Fix until it says `connectivity VERIFIED`** with no readability
+   warnings, then **look at the PNGs** and fix what reads badly. The
+   checker cannot judge taste.
+
+The 37-part STM32 board and the 90-part megaboard each took three rounds.
+
+## What the checker tells you
+
+| Message | Meaning | Usual fix |
+|---|---|---|
+| `SHORT — one piece of wire joins A and B` | ink connects two nets | an elbow ran along another pin or wire: use `"^pin"` (vertical first) or an `x=`/`y=` waypoint |
+| `OPEN — net N is drawn as k separate pieces` | a net's pins are not all joined | add the wire, or put a flag of that net on each piece |
+| `pin U1.P is connected in the netlist but not drawn` | the symbol you drew lacks that pin | add it to the box's `pins` |
+| `part X is not placed on any sheet` | forgotten part | place it |
+| `text "…" is struck through by a wire` | a wire crosses a label | move the wire or set `label` to another side |
+| `the title block covers …` | the bottom-right corner is occupied | grow the sheet `size` |
+| `no net given and none known at that point` | a flag at a bare point | give the flag a `net` |
+
+Errors make the CLI exit non-zero and stamp the sheet `NOT VERIFIED`.
+
+## Conventions that make a sheet read well
+
+* Signal flows left to right; supply rails run along the top, ground hangs
+  below. Power enters a sheet on the left and leaves on the right.
+* Decoupling capacitors hang from the rail next to the pin they serve.
+* Join sheets with named flags (`style: "port"` for signals that leave the
+  sheet, power flags for rails), not long wires.
+* Give compiler-made net names a readable alias in `net_names`.
+* Draw a part with more than about forty pins as units: supply, system
+  pins, one unit per port (`unit`, and `"unused": "hide"` where a port uses
+  few pins). Put the units in the part's `symbol` block in the stdlib so
+  every board gets them.
+* When a line needs a pull-up and the row above is occupied, hang the
+  resistor below the line with a small rail label rather than cross the row.
+* When adjacent pins fan out to separate circuits, let the top line turn
+  first and each lower line turn further out; nothing crosses.
+* Write the overview sheet last, from the nets the other sheets share.
+
+## Geometry to remember
+
+* Grid unit = 50 mil. A two-pin part is 6 units long: placed at `(x, y)`,
+  its pins are at ±3. `rot: 90` stands it upright with pin 1 on top.
+* A box placed at `(x, y)` has its top-left corner there. Left and right
+  pins end 2 units outside the body, the first one 2 units below the top,
+  the rest every 2 units. A box of `n` rows is `2n + 2` units tall.
+* Wire points may name pins (`"U1.VIN"`), so only parts need coordinates.
+
+## Worked examples
+
+| Board | Script | Shows |
+|---|---|---|
+| Arduino Uno R3 | `arduino_uno_r3.py` | four sheets, overview blocks, shaped symbols, a dual op-amp as units |
+| FPGA/DDR4 megaboard | `test_megaboard_fpga_ddr4.py` | 90 parts, a buck stage as a template stamped three times, capacitor banks |
+| STM32F103VB panel | `test_stm32_vb_panel.py` | a 100-pin part as library units, hidden unused pins, fan-out without crossings |
+
+Each script reproduces the checked-in layout byte for byte.
+
+## A first draft without anyone drawing
+
+```sh
+scripts/schematic_authoring/auto.sh <board>
+```
+
+`auto_layout.py` lays a board out from its brief with no model and no hand
+work, into `tests/scratch/auto/`. Its rules:
+
+- Every part with three or more pins is an anchor. A transistor or an
+  op-amp unit is drawn with its stdlib symbol (the brief lists each
+  shape's pin positions under `shapes`); anything else is a box.
+- Each signal pin gets its own horizontal lane on which its resistors,
+  capacitors and diodes are laid out. Rows are spaced so lanes never cross.
+- A regulator or protection IC takes its supply on the left and delivers on
+  the right, with the inductor in line and its own capacitors on the rail.
+- A connector or small part (up to 8 pins) whose signals mostly go to one
+  larger part sits at the end of that part's lanes and is wired straight
+  across. A transistor driven by an IC pin sits at the end of that pin's
+  lane.
+- Any other net that reaches another anchor ends in a named label.
+
+The result verifies and reads correctly pin by pin, but it does not show
+the board's structure the way a drawn layout does: there are no functional
+sheets, links between two large ICs are labels, and a part between two
+pins of the same IC (a boot capacitor) is a labelled spur. Use it as a
+starting point or a fallback, not as the finished drawing. It is a
+prototype in Python; the checker and renderer it relies on are the real
+ones.
+
+## When the board changes
+
+The layout names parts and pins. After an edit to the board, run `draw.sh`
+again: new parts are reported as not placed, removed ones as not in the
+netlist, rewired pins as shorts or opens. Fix the script where it points.
+Nothing repairs a layout automatically yet.

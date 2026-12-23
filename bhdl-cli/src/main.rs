@@ -4893,7 +4893,16 @@ fn run_drawn(
         return Ok(());
     }
     let board = source_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let view = bhdl_schematic::drawn::net_view(netlist, &board);
+    let mut view = bhdl_schematic::drawn::net_view(netlist, &board);
+    // Symbols come from the board's own source and imports: `symbol`
+    // blocks pick a `shape` or lay out a box, `shape` blocks hold the ink.
+    let library = bhdl_schematic::drawn::SymbolLibrary::new(&analysis.symbol_definitions, &analysis.shape_definitions)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let names: Vec<String> = view.instances.keys().cloned().collect();
+    for name in names {
+        let shapes = bhdl_schematic::drawn::symbols::shapes_of(&name, &view.instances[&name], &library);
+        view.instances.get_mut(&name).expect("instance").shapes = shapes;
+    }
     if let Some(path) = &opts.brief {
         fs::write(path, serde_json::to_string_pretty(&view)?)?;
         println!(
@@ -4916,10 +4925,6 @@ fn run_drawn(
         .map_err(|e| anyhow::anyhow!("cannot read layout {}: {e}", layout_path.display()))?;
     let layout: bhdl_schematic::drawn::DrawnLayout = serde_json::from_str(&text)
         .map_err(|e| anyhow::anyhow!("layout {}: {e}", layout_path.display()))?;
-    // Symbols come from the board's own source and imports: `symbol`
-    // blocks pick a `shape` or lay out a box, `shape` blocks hold the ink.
-    let library = bhdl_schematic::drawn::SymbolLibrary::new(&analysis.symbol_definitions, &analysis.shape_definitions)
-        .map_err(|e| anyhow::anyhow!(e))?;
     let doc = bhdl_schematic::drawn::resolve(&layout, &view, &library);
     let sheets = bhdl_schematic::drawn::render(&doc);
     let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| board.clone());
