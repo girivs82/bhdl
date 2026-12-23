@@ -304,6 +304,7 @@ name = "bhdl-components"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bhdl-common",
  "chrono",
  "clap",
  "console",
@@ -322,6 +323,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-test",
+ "xml-rs",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ pub mod extract;
 pub mod refdes;
 pub mod sub_layout;
 pub mod v4;
+pub mod drawn;
 
 pub use types::*;
 pub use extract::extract_schematic_data;

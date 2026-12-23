@@ -1,0 +1,212 @@
+// Schematic shapes for discrete parts.
+//
+// A `shape` is the drawn ink of a schematic symbol plus its pin anchors.
+// A part picks one with `symbol <Entity> { body <shape>; }`.
+//
+// Frame: grid units (1 unit = 50 mil), x to the right, y DOWN. The origin
+// is the point a drawing places the part at. Pin anchors sit on the grid
+// (whole units) so wires land on them; everything else may be fractional.
+//
+//   pin <name> at (x, y) lead (x, y) -> ...;   anchor, and the pin's own
+//                                              stroke from the anchor
+//   pin <name> at (x, y) lead (x, y) optional; may be left unbound
+//   line (a) -> (b) -> ...;                    open stroke
+//   polygon (a) -> (b) -> ... fill;            closed outline
+//   rect (corner) (corner) fill;
+//   circle (centre) r <radius> fill;
+//   arc (centre) r <radius> from <deg> to <deg>;   0 = +x, 90 = down
+//   text (x, y) "+";                           fixed text, centred
+//   text (x, y) "{refdes}";                    where the part's reference
+//   text (x, y) "{value}";                     and value go, left-aligned
+//                                              (default: beside the body);
+//                                              not mirrored when the part
+//                                              is flipped
+//   bounds (corner) (corner);                  box that labels keep clear
+//                                              of (default: the strokes)
+//
+// Two-terminal shapes lie flat: pin 1 on the left at (-3, 0), pin 2 on the
+// right at (3, 0). Diodes name their pins A (left) and K (right).
+//
+// These drawings are original work following the IEC 60617 / IEEE 315
+// conventions; nothing here is copied from a CAD vendor's library.
+
+// ── Passives ────────────────────────────────────────────────────────
+
+shape resistor {
+    pin 1 at (-3, 0) lead (-1.6, 0);
+    pin 2 at (3, 0) lead (1.6, 0);
+    rect (-1.6, -0.6) (1.6, 0.6) fill;
+}
+
+// A two-terminal part with no drawing of its own.
+shape generic2 {
+    pin 1 at (-3, 0) lead (-1.6, 0);
+    pin 2 at (3, 0) lead (1.6, 0);
+    rect (-1.6, -0.6) (1.6, 0.6) fill;
+}
+
+shape varistor {
+    pin 1 at (-3, 0) lead (-1.6, 0);
+    pin 2 at (3, 0) lead (1.6, 0);
+    rect (-1.6, -0.6) (1.6, 0.6) fill;
+    line (-2, 1.1) -> (-1.4, 1.1) -> (1.4, -1.1);
+    bounds (-1.6, -1.1) (1.6, 1.1);
+}
+
+shape fuse {
+    pin 1 at (-3, 0) lead (-1.5, 0);
+    pin 2 at (3, 0) lead (1.5, 0);
+    rect (-1.5, -0.55) (1.5, 0.55) fill;
+    line (-1.5, 0) -> (1.5, 0);
+}
+
+shape capacitor {
+    pin 1 at (-3, 0) lead (-0.3, 0);
+    pin 2 at (3, 0) lead (0.3, 0);
+    line (-0.3, -1.1) -> (-0.3, 1.1);
+    line (0.3, -1.1) -> (0.3, 1.1);
+}
+
+// Pin 1 is the positive plate.
+shape capacitor_polarized {
+    pin 1 at (-3, 0) lead (-0.3, 0);
+    pin 2 at (3, 0) lead (0.3, 0);
+    line (-0.3, -1.1) -> (-0.3, 1.1);
+    line (0.65, -1.1) -> (0.4, -0.6) -> (0.3, 0) -> (0.4, 0.6) -> (0.65, 1.1);
+    line (-1.3, -0.8) -> (-0.7, -0.8);
+    line (-1, -1.1) -> (-1, -0.5);
+    bounds (-0.3, -1.1) (0.65, 1.1);
+}
+
+shape inductor {
+    pin 1 at (-3, 0) lead (-1.6, 0);
+    pin 2 at (3, 0) lead (1.6, 0);
+    arc (-1.2, 0) r 0.4 from 180 to 360;
+    arc (-0.4, 0) r 0.4 from 180 to 360;
+    arc (0.4, 0) r 0.4 from 180 to 360;
+    arc (1.2, 0) r 0.4 from 180 to 360;
+    bounds (-1.6, -0.6) (1.6, 0.2);
+}
+
+// CASE is the grounded can or the third terminal of a resonator.
+shape crystal {
+    pin 1 at (-3, 0) lead (-0.9, 0);
+    pin 2 at (3, 0) lead (0.9, 0);
+    pin CASE at (0, 3) lead (0, 1.15) optional;
+    line (-0.9, -0.9) -> (-0.9, 0.9);
+    line (0.9, -0.9) -> (0.9, 0.9);
+    rect (-0.45, -1.15) (0.45, 1.15) fill;
+    bounds (-0.9, -1.15) (0.9, 1.15);
+}
+
+// Momentary push-button, normally open.
+shape push_button {
+    pin 1 at (-3, 0) lead (-1.22, 0);
+    pin 2 at (3, 0) lead (1.22, 0);
+    circle (-1, 0) r 0.22 fill;
+    circle (1, 0) r 0.22 fill;
+    line (-1.15, -0.75) -> (1.15, -0.75);
+    line (0, -0.75) -> (0, -1.5);
+    line (-0.45, -1.5) -> (0.45, -1.5);
+    bounds (-1.2, -1.5) (1.2, 0.25);
+}
+
+// ── Diodes: anode A on the left, cathode K on the right ─────────────
+
+shape diode {
+    pin A at (-3, 0) lead (-0.8, 0);
+    pin K at (3, 0) lead (0.8, 0);
+    polygon (-0.8, -0.8) -> (-0.8, 0.8) -> (0.8, 0) fill;
+    line (0.8, -0.8) -> (0.8, 0.8);
+}
+
+shape zener {
+    pin A at (-3, 0) lead (-0.8, 0);
+    pin K at (3, 0) lead (0.8, 0);
+    polygon (-0.8, -0.8) -> (-0.8, 0.8) -> (0.8, 0) fill;
+    line (0.45, -1) -> (0.8, -0.8) -> (0.8, 0.8) -> (1.15, 1);
+    bounds (-0.8, -0.8) (0.8, 0.8);
+}
+
+shape schottky {
+    pin A at (-3, 0) lead (-0.8, 0);
+    pin K at (3, 0) lead (0.8, 0);
+    polygon (-0.8, -0.8) -> (-0.8, 0.8) -> (0.8, 0) fill;
+    line (0.45, -0.55) -> (0.45, -0.8) -> (0.8, -0.8) -> (0.8, 0.8) -> (1.15, 0.8) -> (1.15, 0.55);
+    bounds (-0.8, -0.8) (0.8, 0.8);
+}
+
+shape led {
+    pin A at (-3, 0) lead (-0.8, 0);
+    pin K at (3, 0) lead (0.8, 0);
+    polygon (-0.8, -0.8) -> (-0.8, 0.8) -> (0.8, 0) fill;
+    line (0.8, -0.8) -> (0.8, 0.8);
+    line (-0.5, -1) -> (0.1, -1.75);
+    line (-0.22, -1.67) -> (0.1, -1.75) -> (0.04, -1.41);
+    line (0.25, -1) -> (0.85, -1.75);
+    line (0.53, -1.67) -> (0.85, -1.75) -> (0.79, -1.41);
+    bounds (-0.8, -1.75) (0.8, 0.8);
+}
+
+// ── Transistors: control pin on the left ────────────────────────────
+
+// Gate left, drain up, source down. The arrow sits on the source leg and
+// points into the channel.
+shape nmos {
+    pin G at (-4, 0) lead (-2.1, 0);
+    pin D at (0, -4) lead (0, -1.2) -> (-1.5, -1.2);
+    pin S at (0, 4) lead (0, 1.2) -> (-1.5, 1.2);
+    circle (-0.8, 0) r 2.3 fill;
+    line (-2.1, -1.4) -> (-2.1, 1.4);
+    line (-1.5, -1.8) -> (-1.5, 1.8);
+    line (-0.85, 0.85) -> (-1.5, 1.2) -> (-0.85, 1.55);
+}
+
+// As nmos, with the arrow pointing out of the channel.
+shape pmos {
+    pin G at (-4, 0) lead (-2.1, 0);
+    pin D at (0, -4) lead (0, -1.2) -> (-1.5, -1.2);
+    pin S at (0, 4) lead (0, 1.2) -> (-1.5, 1.2);
+    circle (-0.8, 0) r 2.3 fill;
+    line (-2.1, -1.4) -> (-2.1, 1.4);
+    line (-1.5, -1.8) -> (-1.5, 1.8);
+    line (-0.95, 0.85) -> (-0.3, 1.2) -> (-0.95, 1.55);
+}
+
+// Base left, collector up, emitter down, arrow leaving the base.
+shape npn {
+    pin B at (-4, 0) lead (-2.1, 0);
+    pin C at (0, -4) lead (0, -1.4) -> (-2.1, -0.5);
+    pin E at (0, 4) lead (0, 1.4) -> (-2.1, 0.5);
+    circle (-0.8, 0) r 2.3 fill;
+    line (-2.1, -1.5) -> (-2.1, 1.5);
+    line (-0.97, 1.31) -> (-0.3, 1.27) -> (-0.73, 0.76);
+}
+
+// As npn, with the arrow pointing at the base.
+shape pnp {
+    pin B at (-4, 0) lead (-2.1, 0);
+    pin C at (0, -4) lead (0, -1.4) -> (-2.1, -0.5);
+    pin E at (0, 4) lead (0, 1.4) -> (-2.1, 0.5);
+    circle (-0.8, 0) r 2.3 fill;
+    line (-2.1, -1.5) -> (-2.1, 1.5);
+    line (-1.07, 1.27) -> (-1.5, 0.76) -> (-0.83, 0.72);
+}
+
+// ── Amplifiers ──────────────────────────────────────────────────────
+
+// Inverting input on top; flip the part in a drawing to put the
+// non-inverting one there. The supply legs are optional so that only one
+// unit of a dual or quad part has to carry them.
+shape opamp {
+    pin INN at (0, -2) lead (2, -2);
+    pin INP at (0, 2) lead (2, 2);
+    pin OUT at (12, 0) lead (10, 0);
+    pin VP at (6, -4) lead (6, -2) optional;
+    pin VN at (6, 4) lead (6, 2) optional;
+    polygon (2, -4) -> (2, 4) -> (10, 0) fill;
+    text (3.2, -2) "−";
+    text (3.2, 2) "+";
+    text (7.2, -2.8) "{refdes}";
+    text (7.2, 3.5) "{value}";
+}

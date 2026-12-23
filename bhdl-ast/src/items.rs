@@ -1368,12 +1368,17 @@ impl SymbolDef {
             })
     }
 
+    /// Every `body` statement directly in the symbol, in source order.
+    pub fn bodies(&self) -> impl Iterator<Item = SymbolBodyHint> {
+        self.0.children().filter_map(SymbolBodyHint::cast)
+    }
+
     /// Get all side definitions
     pub fn sides(&self) -> impl Iterator<Item = SymbolSide> {
         self.0.children().filter_map(SymbolSide::cast)
     }
 
-    /// Get all part definitions (Phase 2 multi-part symbols)
+    /// Get all part definitions (the units of a multi-unit symbol)
     pub fn parts(&self) -> impl Iterator<Item = SymbolPart> {
         self.0.children().filter_map(SymbolPart::cast)
     }
@@ -1502,6 +1507,154 @@ impl SymbolPart {
     /// Get sides within this part
     pub fn sides(&self) -> impl Iterator<Item = SymbolSide> {
         self.0.children().filter_map(SymbolSide::cast)
+    }
+
+    /// `body` statements within this part
+    pub fn bodies(&self) -> impl Iterator<Item = SymbolBodyHint> {
+        self.0.children().filter_map(SymbolBodyHint::cast)
+    }
+}
+
+/// The significant (non-trivia) tokens of a node, as (kind, text).
+fn significant_tokens(node: &SyntaxNode<BhdlLanguage>) -> Vec<(SyntaxKind, String)> {
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !matches!(t.kind(), SyntaxKind::WHITESPACE | SyntaxKind::COMMENT))
+        .map(|t| (t.kind(), t.text().to_string()))
+        .collect()
+}
+
+/// A body statement: `body resistor;`,
+/// `body opamp { INP = IN_A_P, OUT = OUT_A }`, `body pmos when channel == "pmos";`
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SymbolBodyHint(pub(crate) SyntaxNode<BhdlLanguage>);
+
+impl AstNode for SymbolBodyHint {
+    type Language = BhdlLanguage;
+    fn can_cast(kind: SyntaxKind) -> bool { kind == SyntaxKind::SYMBOL_BODY_HINT }
+    fn cast(syntax: SyntaxNode<BhdlLanguage>) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) { Some(Self(syntax)) } else { None }
+    }
+    fn syntax(&self) -> &SyntaxNode<BhdlLanguage> { &self.0 }
+}
+
+impl SymbolBodyHint {
+    /// The shape (or built-in body kind) named after `body`.
+    pub fn shape(&self) -> Option<String> {
+        significant_tokens(&self.0).into_iter().find(|(k, _)| *k == SyntaxKind::IDENT).map(|(_, t)| t)
+    }
+
+    /// `(shape pin, entity pin)` pairs from the braces.
+    pub fn pin_map(&self) -> Vec<(String, String)> {
+        let toks = significant_tokens(&self.0);
+        let (Some(open), Some(close)) = (
+            toks.iter().position(|(k, _)| *k == SyntaxKind::L_BRACE),
+            toks.iter().position(|(k, _)| *k == SyntaxKind::R_BRACE),
+        ) else {
+            return Vec::new();
+        };
+        let inner = &toks[open + 1..close.max(open + 1)];
+        inner
+            .windows(3)
+            .filter(|w| w[1].0 == SyntaxKind::EQ)
+            .map(|w| (w[0].1.clone(), w[2].1.clone()))
+            .collect()
+    }
+
+    /// `when <attribute> == "<value>"`.
+    pub fn when(&self) -> Option<(String, String)> {
+        let toks = significant_tokens(&self.0);
+        let at = toks.iter().position(|(k, _)| *k == SyntaxKind::WHEN_KW)?;
+        let attr = toks.get(at + 1)?.1.clone();
+        let value = toks.get(at + 3)?.1.trim_matches('"').to_string();
+        Some((attr, value))
+    }
+}
+
+/// Shape definition: `shape resistor { pin 1 at (-3, 0); rect ... }`
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ShapeDef(pub(crate) SyntaxNode<BhdlLanguage>);
+
+impl AstNode for ShapeDef {
+    type Language = BhdlLanguage;
+    fn can_cast(kind: SyntaxKind) -> bool { kind == SyntaxKind::SHAPE_DEF }
+    fn cast(syntax: SyntaxNode<BhdlLanguage>) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) { Some(Self(syntax)) } else { None }
+    }
+    fn syntax(&self) -> &SyntaxNode<BhdlLanguage> { &self.0 }
+}
+
+/// One statement of a shape, as its keyword and the tokens after it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeStatement {
+    /// `pin`, `line`, `polygon`, `rect`, `circle`, `arc`, `text`, `bounds`.
+    pub keyword: String,
+    /// Words and strings after the keyword, in order (`at`, `lead`, `r`,
+    /// `from`, `to`, `fill`, `optional`, the pin name, a text string).
+    pub words: Vec<String>,
+    /// Every `(x, y)` point, in order.
+    pub points: Vec<[f64; 2]>,
+    /// Bare numbers outside points (radius, angles), in order.
+    pub numbers: Vec<f64>,
+}
+
+impl ShapeDef {
+    /// The shape's name (the identifier after the contextual `shape`).
+    pub fn shape_name(&self) -> Option<String> {
+        significant_tokens(&self.0)
+            .into_iter()
+            .filter(|(k, _)| *k == SyntaxKind::IDENT)
+            .nth(1)
+            .map(|(_, t)| t)
+    }
+
+    /// The statements of the shape, tokens already sorted into words,
+    /// points and numbers.
+    pub fn statements(&self) -> Vec<ShapeStatement> {
+        self.0
+            .children()
+            .filter(|n| {
+                matches!(n.kind(), SyntaxKind::SHAPE_PIN | SyntaxKind::SHAPE_PRIM | SyntaxKind::SHAPE_BOUNDS)
+            })
+            .map(|n| {
+                let toks = significant_tokens(&n);
+                let mut st = ShapeStatement {
+                    keyword: toks.first().map(|(_, t)| t.clone()).unwrap_or_default(),
+                    words: Vec::new(),
+                    points: Vec::new(),
+                    numbers: Vec::new(),
+                };
+                let (mut in_point, mut neg, mut coords) = (false, false, Vec::new());
+                // A shape pin's name may itself be a number: it is the one
+                // token right after `pin`.
+                let name_at = if n.kind() == SyntaxKind::SHAPE_PIN { 1 } else { usize::MAX };
+                for (i, (kind, text)) in toks.iter().enumerate().skip(1) {
+                    match kind {
+                        _ if i == name_at => st.words.push(text.clone()),
+                        SyntaxKind::L_PAREN => {
+                            in_point = true;
+                            coords.clear();
+                        }
+                        SyntaxKind::R_PAREN => {
+                            in_point = false;
+                            if coords.len() == 2 {
+                                st.points.push([coords[0], coords[1]]);
+                            }
+                        }
+                        SyntaxKind::MINUS => neg = true,
+                        SyntaxKind::NUMBER => {
+                            let v = text.parse::<f64>().unwrap_or(0.0) * if neg { -1.0 } else { 1.0 };
+                            neg = false;
+                            if in_point { coords.push(v) } else { st.numbers.push(v) }
+                        }
+                        SyntaxKind::STRING => st.words.push(text.trim_matches('"').to_string()),
+                        SyntaxKind::IDENT | SyntaxKind::OPTIONAL_KW => st.words.push(text.clone()),
+                        _ => {}
+                    }
+                }
+                st
+            })
+            .collect()
     }
 }
 

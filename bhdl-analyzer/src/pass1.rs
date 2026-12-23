@@ -49,6 +49,8 @@ struct Pass1Context {
     model_recipes: HashMap<String, bhdl_common::model::ModelRecipe>,
     // Symbol definitions extracted from imported files
     symbol_definitions: HashMap<String, bhdl_common::SymbolDefinition>,
+    // Shape definitions (drawn symbol ink) extracted from imported files
+    shape_definitions: HashMap<String, bhdl_common::symbol::ShapeDefinition>,
     // Layout definitions extracted from imported files
     layout_definitions: HashMap<String, bhdl_common::LayoutDefinition>,
     // Placement recipes extracted from imported files
@@ -93,6 +95,7 @@ impl Pass1Context {
             stress_recipes: HashMap::new(),
             model_recipes: HashMap::new(),
             symbol_definitions: HashMap::new(),
+            shape_definitions: HashMap::new(),
             layout_definitions: HashMap::new(),
             placement_recipes: HashMap::new(),
             entity_attribute_index: HashMap::new(),
@@ -144,7 +147,7 @@ pub fn populate_global_scope_and_build_definition_scopes_with_base(
     source_file: &SourceFile,
     base_path: &Path
 ) -> (SymbolTable, HashMap<SyntaxNodePtr<BhdlLanguage>, SymbolTable>) {
-    let (registry, _alias_specializations, _expansion_recipes, _symbol_defs, _layout_defs, _placement_recipes, _design_recipes, _stress_recipes, _model_recipes, _entity_attr_index, _entity_param_index, _entity_required_param_index, _entity_value_domains, _entity_attr_param_refs) = build_scope_registry_with_base(source_file, base_path);
+    let (registry, _alias_specializations, _expansion_recipes, _symbol_defs, _layout_defs, _placement_recipes, _design_recipes, _stress_recipes, _model_recipes, _entity_attr_index, _entity_param_index, _entity_required_param_index, _entity_value_domains, _entity_attr_param_refs, _shape_defs) = build_scope_registry_with_base(source_file, base_path);
     // Extract legacy data structures for backward compatibility
     let global_scope = registry.extract_global_scope();
     let definition_scopes = registry.extract_definition_scopes();
@@ -194,6 +197,8 @@ pub fn build_scope_registry_with_base(
     HashMap<String, HashMap<String, Vec<String>>>,
     // Cross-file: per-entity attribute → param bare-reference linkage.
     HashMap<String, HashMap<String, String>>,
+    // `shape` definitions from imported files (drawn symbol ink).
+    HashMap<String, bhdl_common::symbol::ShapeDefinition>,
 ) {
     println!("Building scope registry (Pass 1)...");
     let mut context = Pass1Context::new();
@@ -246,7 +251,8 @@ pub fn build_scope_registry_with_base(
     let entity_required_param_index = context.entity_required_param_index;
     let entity_value_domains = context.entity_value_domains;
     let entity_attr_param_refs = context.entity_attr_param_refs;
-    (context.registry, alias_specializations, expansion_recipes, symbol_definitions, layout_definitions, placement_recipes, design_recipes, stress_recipes, model_recipes, entity_attribute_index, entity_param_index, entity_required_param_index, entity_value_domains, entity_attr_param_refs)
+    let shape_definitions = context.shape_definitions;
+    (context.registry, alias_specializations, expansion_recipes, symbol_definitions, layout_definitions, placement_recipes, design_recipes, stress_recipes, model_recipes, entity_attribute_index, entity_param_index, entity_required_param_index, entity_value_domains, entity_attr_param_refs, shape_definitions)
 }
 
 // Pass 1 recursive helper (takes Pass1Context)
@@ -1215,6 +1221,11 @@ fn process_import(import: &ImportStmt, context: &mut Pass1Context) {
             for (name, sym) in imported_symbols {
                 context.symbol_definitions.insert(name, sym);
             }
+            let (imported_shapes, shape_problems) = crate::extract_shape_definitions(&imported_source);
+            for problem in shape_problems {
+                println!("Error in import '{}': {}", path, problem);
+            }
+            context.shape_definitions.extend(imported_shapes);
             let imported_layouts = crate::extract_layout_definitions(&imported_source);
             for (name, lay) in imported_layouts {
                 context.layout_definitions.insert(name, lay);

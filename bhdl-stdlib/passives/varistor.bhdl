@@ -6,6 +6,8 @@
 //
 // Grammar discipline: parser-compatible v2.0 subset.
 
+import { varistor } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity Varistor(part_no: string = "") {
     pin A: signal inout;     //                                 (pin 1)
     pin B: signal inout;     //                                 (pin 2)
@@ -21,3 +23,6 @@ entity Varistor(part_no: string = "") {
     attribute v_working  = 5.5V;
     attribute esd_rating = "IEC61000-4-2 ±8kV contact";
 }
+
+// Schematic symbol.
+symbol Varistor { body varistor { 1 = A, 2 = B } }

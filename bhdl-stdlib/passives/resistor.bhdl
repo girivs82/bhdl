@@ -11,6 +11,8 @@
 // the resistor's dissipation — so the "10 W" now reaches the part instead of
 // being silently swallowed as an unknown argument.
 
+import { resistor } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity Res(value: resistance, tolerance: percentage = 5%, wattage: power = 0.25W) {
     pin 1: signal inout;
     pin 2: signal inout;
@@ -35,3 +37,6 @@ entity Res(value: resistance, tolerance: percentage = 5%, wattage: power = 0.25W
 }
 
 alias Resistor = Res;
+
+// Schematic symbol.
+symbol Res { body resistor; }

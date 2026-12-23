@@ -1,0 +1,189 @@
+//! Authored schematic layouts (docs/spec/Schematic_Drawn_Layout.md): the
+//! checked-in Arduino Uno R3 layout must PROVE its wiring against the
+//! netlist the real pipeline synthesizes, and a layout with a wire moved
+//! onto the wrong pin must be rejected.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+/// Copy the board next to a layout in a temp dir so the run never touches
+/// the tracked `.refdes` sidecar.
+fn stage(name: &str, layout: &str) -> (PathBuf, PathBuf) {
+    stage_with(name, layout, "")
+}
+
+/// As [`stage`], with BHDL appended to the board's source.
+fn stage_with(name: &str, layout: &str, extra_source: &str) -> (PathBuf, PathBuf) {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let board = dir.join("arduino_uno_r3.bhdl");
+    let source = std::fs::read_to_string(root.join("tests/circuits/realistic/arduino_uno_r3.bhdl")).unwrap();
+    std::fs::write(&board, source + extra_source).unwrap();
+    std::fs::write(dir.join("arduino_uno_r3.bhdl.sch.json"), layout).unwrap();
+    (dir, board)
+}
+
+fn run(dir: &PathBuf, board: &PathBuf) -> (bool, String) {
+    let root = workspace_root();
+    let out = Command::new(env!("CARGO_BIN_EXE_bhdl-cli"))
+        .current_dir(&root)
+        .env_remove("BHDL_LIB_PATH")
+        .arg(board)
+        .args(["visualize", "-o"])
+        .arg(dir.join("view.html"))
+        .arg("--drawn")
+        .arg(dir.join("uno.svg"))
+        .output()
+        .expect("spawn bhdl-cli");
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
+}
+
+fn layout() -> String {
+    std::fs::read_to_string(workspace_root().join("tests/circuits/realistic/arduino_uno_r3.bhdl.sch.json")).unwrap()
+}
+
+#[test]
+fn uno_layout_verifies_against_netlist() {
+    let (dir, board) = stage("bhdl_drawn_ok", &layout());
+    let (ok, log) = run(&dir, &board);
+    assert!(ok, "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist"), "{log}");
+    assert!(log.contains("0 readability warnings"), "{log}");
+    for n in 1..=4 {
+        let svg = std::fs::read_to_string(dir.join(format!("uno_{n}.svg"))).unwrap();
+        assert!(svg.contains("wiring verified against netlist"));
+    }
+}
+
+#[test]
+fn miswired_layout_is_rejected() {
+    // Land the crystal's XTAL2 wire on XTAL1 instead: a short and an open.
+    let bad = layout().replace(r#"["U3.PC0", "R_xt.2""#, r#"["U3.XTAL1", "R_xt.2""#);
+    assert_ne!(bad, layout(), "fixture wire not found");
+    let (dir, board) = stage("bhdl_drawn_bad", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok, "a miswired drawing must fail");
+    assert!(log.contains("SHORT"), "{log}");
+    let svg = std::fs::read_to_string(dir.join("uno_3.svg")).unwrap();
+    assert!(svg.contains("NOT VERIFIED"));
+}
+
+#[test]
+fn template_stamp_that_does_not_fit_is_rejected() {
+    // Stamp the TX LED row with the RX LED: the row's wire then joins two nets.
+    let bad = layout().replace(r#""led": "LED_TX""#, r#""led": "LED_RX""#);
+    assert_ne!(bad, layout(), "fixture stamp not found");
+    let (dir, board) = stage("bhdl_drawn_stamp", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok, "a stamp with the wrong part must fail");
+    assert!(log.contains("LED_RX") && log.contains("LED_TX"), "{log}");
+}
+
+#[test]
+fn misspelt_layout_key_is_rejected() {
+    let bad = layout().replacen(r#""rot": 90"#, r#""rotation": 90"#, 1);
+    assert_ne!(bad, layout());
+    let (dir, board) = stage("bhdl_drawn_typo", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok);
+    assert!(log.contains("unknown field"), "{log}");
+}
+
+#[test]
+fn symbols_are_drawn_from_bhdl_shapes() {
+    // The checked-in layout names no symbol for its discretes or its
+    // op-amp: they come from `symbol`/`shape` blocks in bhdl-stdlib.
+    let text = layout();
+    assert!(!text.contains("\"opamp\""), "the layout must not name the op-amp symbol itself");
+    // A board can restyle a part in its own source. Here every resistor
+    // becomes a circle between the same two pin anchors, so the drawing
+    // still verifies and the circles show up in the ink.
+    let restyle = r#"
+shape resistor {
+    pin 1 at (-3, 0) lead (-1, 0);
+    pin 2 at (3, 0) lead (1, 0);
+    circle (0, 0) r 1 fill;
+}
+"#;
+    let (dir, board) = stage("bhdl_drawn_plain", &text);
+    let (ok, log) = run(&dir, &board);
+    assert!(ok, "{log}");
+    let plain = std::fs::read_to_string(dir.join("uno_2.svg")).unwrap();
+    let (dir, board) = stage_with("bhdl_drawn_restyled", &text, restyle);
+    let (ok, log) = run(&dir, &board);
+    assert!(ok, "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist"), "{log}");
+    let restyled = std::fs::read_to_string(dir.join("uno_2.svg")).unwrap();
+    let circles = |svg: &str| svg.matches("<circle").count();
+    assert!(
+        circles(&restyled) > circles(&plain),
+        "a board-level shape must replace the library one ({} vs {} circles)",
+        circles(&restyled),
+        circles(&plain)
+    );
+}
+
+#[test]
+fn a_unit_the_part_does_not_have_is_rejected() {
+    let bad = layout().replace(r#""unit": "B""#, r#""unit": "C""#);
+    assert_ne!(bad, layout(), "fixture unit not found");
+    let (dir, board) = stage("bhdl_drawn_unit", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok, "an unknown unit must fail");
+    assert!(log.contains("has no unit \"C\""), "{log}");
+}
+
+#[test]
+fn overview_blocks_are_checked_like_any_other_wiring() {
+    // Run the overview's VBUS wire into the USB bridge's +5V pin instead:
+    // two nets joined on the block diagram.
+    let bad = layout().replace(
+        r#"["Power.VBUS", "x=46", "y=20", "USB bridge.VBUS"]"#,
+        r#"["Power.VBUS", "x=46", "y=20", "USB bridge.VCC_5V"]"#,
+    );
+    assert_ne!(bad, layout(), "fixture wire not found");
+    let (dir, board) = stage("bhdl_drawn_root_short", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok, "a block diagram that joins two nets must fail");
+    assert!(log.contains("sheet \"Overview\": SHORT"), "{log}");
+
+    // A block may only show nets its sheet really shares: USB D+ never
+    // leaves the USB bridge sheet.
+    let bad = layout().replace(
+        r#"{"sheet": "Power", "at": [16, 50], "w": 14, "pins": {"right": ["VBUS", "VCC_5V"]"#,
+        r#"{"sheet": "Power", "at": [16, 50], "w": 14, "pins": {"right": ["VBUS", "VCC_5V", "USB_DP"]"#,
+    );
+    assert_ne!(bad, layout(), "fixture block not found");
+    let (dir, board) = stage("bhdl_drawn_root_pin", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok, "a block pin for a net the sheet does not share must fail");
+    assert!(log.contains("USB_DP"), "{log}");
+}
+
+#[test]
+fn an_imported_kicad_symbol_draws_and_verifies() {
+    // Convert KiCad's resistor into a `shape`, lay it flat like the stdlib
+    // one, and let the board use it in place of the library resistor.
+    let root = workspace_root();
+    let out = Command::new(env!("CARGO_BIN_EXE_bhdl-import-shape"))
+        .current_dir(&root)
+        .args(["kicad", "bhdl-components/sample_data/basic_components.kicad_sym"])
+        .args(["--symbol", "R", "--rotate", "270", "--name", "resistor"])
+        .output()
+        .expect("spawn bhdl-import-shape");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let shape = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(shape.contains("shape resistor {"), "{shape}");
+    assert!(shape.contains("pin 1 at (-3, 0)") && shape.contains("pin 2 at (3, 0)"), "{shape}");
+
+    let (dir, board) = stage_with("bhdl_drawn_imported", &layout(), &format!("\n{shape}"));
+    let (ok, log) = run(&dir, &board);
+    assert!(ok, "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist"), "{log}");
+}

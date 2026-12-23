@@ -15,6 +15,8 @@
 //
 // Datasheet sources: TI LM741 / TL072 / LM358, ADI OP07.
 
+import { opamp } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity OpAmp(
     part_no: string        = "LM741",
     gbw: frequency         = 1MHz,    // gain-bandwidth product
@@ -69,3 +71,6 @@ alias OPAMP_LM741 = OpAmp("LM741", 1MHz, 0.5, 2mV, 1.7mA, 1, 200000, 2MΩ, 75Ω)
 alias OPAMP_TL072 = OpAmp("TL072", 3MHz, 13, 3mV, 1.4mA, 2, 200000, 1000000MΩ, 75Ω);   // JFET input
 alias OPAMP_LM358 = OpAmp("LM358", 1MHz, 0.5, 2mV, 0.7mA, 2, 100000, 2MΩ, 75Ω);  // single-supply
 alias OPAMP_OP07  = OpAmp("OP07", 600kHz, 0.3, 75µV, 2.5mA, 1, 400000, 33MΩ, 60Ω); // precision
+
+// Schematic symbol.
+symbol OpAmp { body opamp { VP = VCC, VN = VEE } }

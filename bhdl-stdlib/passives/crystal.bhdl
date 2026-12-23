@@ -12,6 +12,8 @@
 //
 // Grammar discipline: parser-compatible v2.0 subset.
 
+import { crystal } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity Crystal(part_no: string = "", freq_mhz: float = 16.0) {
     pin A: signal inout;     //                                 (pin 1)
     pin B: signal inout;     //                                 (pin 2)
@@ -69,3 +71,8 @@ entity Crystal_GND24(part_no: string = "", freq_mhz: float = 16.0) {
     attribute esr             = 80Ω;
     attribute drive_level_max_mw = 0.1;
 }
+
+// Schematic symbols. The three-terminal resonator draws its case-ground
+// pin as the leg under the body.
+symbol Crystal { body crystal { 1 = A, 2 = B } }
+symbol Crystal_GND2 { body crystal { 1 = A, 2 = B, CASE = GND2 } }

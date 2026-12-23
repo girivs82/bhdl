@@ -9,6 +9,8 @@
 // was a phantom claim: two 10 µH inductors differ 10× in saturation
 // current, and a made-up rating silently blessed saturating bucks.
 
+import { inductor } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity Ind(value: inductance, rated_current: current = 0A) {
     pin 1: signal inout;
     pin 2: signal inout;
@@ -39,3 +41,6 @@ entity Ind(value: inductance, rated_current: current = 0A) {
 }
 
 alias Inductor = Ind;
+
+// Schematic symbol.
+symbol Ind { body inductor; }
