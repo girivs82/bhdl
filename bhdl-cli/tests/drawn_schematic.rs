@@ -212,3 +212,27 @@ fn a_100_pin_part_draws_as_library_units() {
     assert!(ports.contains(">PA1<") && ports.contains("class=\"nc\""), "port A shows its unused pins, marked");
     assert!(ports.contains(">PE8<") && !ports.contains(">PE0<"), "port E hides its unused pins");
 }
+
+#[test]
+fn a_wire_through_a_label_and_a_covered_group_are_warned_about() {
+    // The megaboard's core-rail sheet: push the feedback wire back under
+    // the low-side FET's label, and shrink the sheet so the title block
+    // lands on the group box. Wiring still verifies; both are warnings.
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join("bhdl_drawn_readability");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = "test_megaboard_fpga_ddr4.bhdl";
+    let board = dir.join(name);
+    std::fs::copy(root.join("tests/circuits/realistic").join(name), &board).unwrap();
+    let good = std::fs::read_to_string(root.join("tests/circuits/realistic").join(format!("{name}.sch.json"))).unwrap();
+    let bad = good
+        .replace("[112, 62], [112, 48]", "[108, 62], [108, 48]")
+        .replace(r#""size": [180, 84]"#, r#""size": [180, 76]"#);
+    assert_ne!(bad, good, "fixture text not found");
+    std::fs::write(dir.join(format!("{name}.sch.json")), bad).unwrap();
+    let (ok, log) = run(&dir, &board);
+    assert!(ok, "{log}");
+    assert!(log.contains("is struck through by a wire"), "{log}");
+    assert!(log.contains("the title block covers part of the group"), "{log}");
+}
