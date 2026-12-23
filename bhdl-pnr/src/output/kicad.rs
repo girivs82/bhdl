@@ -243,9 +243,20 @@ pub fn export_kicad_pcb_with_fills(
                 }
             }
 
+            // The zone text is built in `zhead` and written once per
+            // outline component further down: a shaped region whose
+            // union rects fall apart into separate pieces ships one
+            // zone per piece.
+            let zbuf_main = std::mem::take(&mut zbuf);
+            // A regioned pour OUTRANKS the whole-layer pour it sits in
+            // (the fill engine already voids the blanket around its
+            // claim). Say so in the file, or a refill inside KiCad
+            // breaks the tie its own way and hands the area to the
+            // blanket. Whole-layer pours keep KiCad's default 0.
+            let prio = if net.plane_region.is_some() { " (priority 1)" } else { "" };
             zbuf.push_str(&format!(
-                "  (zone (net {}) (net_name \"{}\") (layer \"{}\") (hatch edge 0.5)\n",
-                n, net.name, layer_name
+                "  (zone (net {}) (net_name \"{}\") (layer \"{}\") (hatch edge 0.5){}\n",
+                n, net.name, layer_name, prio
             ));
             // Header MUST agree with the shipped fill geometry (the
             // starved_thermal lesson): SOLID for dedicated Power planes
@@ -288,20 +299,33 @@ pub fn export_kicad_pcb_with_fills(
                 } else {
                     None
                 };
-            zbuf.push_str("    (polygon (pts\n");
-            match &poly_boundary {
-                Some(b) => {
-                    for (x, y) in b {
-                        zbuf.push_str(&format!("      (xy {x} {y})\n"));
+            let zhead = std::mem::replace(&mut zbuf, zbuf_main);
+            // Zone OUTLINES, one entry per zone: the outer ring first,
+            // then its holes (KiCad reads every further `polygon` of a
+            // zone as a hole). A shaped region ships the union of its
+            // rects, not their bounding box: the declared zone and the
+            // shipped fill must describe the same copper, or a refill
+            // inside KiCad floods the whole bbox.
+            let zone_outlines: Vec<Vec<Vec<(f64, f64)>>> = match &poly_boundary {
+                Some(b) => vec![vec![b.clone()]],
+                None if !net.plane_region_rects.is_empty() => {
+                    let clipped: Vec<(f64, f64, f64, f64)> = net
+                        .plane_region_rects
+                        .iter()
+                        .map(|&(x0, y0, x1, y1)| {
+                            (x0.max(zx0), y0.max(zy0), x1.min(zx1), y1.min(zy1))
+                        })
+                        .filter(|r| r.2 > r.0 && r.3 > r.1)
+                        .collect();
+                    let u = rect_union_outlines(&clipped);
+                    if u.is_empty() {
+                        vec![vec![vec![(zx0, zy0), (zx1, zy0), (zx1, zy1), (zx0, zy1)]]]
+                    } else {
+                        u
                     }
                 }
-                None => {
-                    for (x, y) in [(zx0, zy0), (zx1, zy0), (zx1, zy1), (zx0, zy1)] {
-                        zbuf.push_str(&format!("      (xy {x} {y})\n"));
-                    }
-                }
-            }
-            zbuf.push_str("    ))\n");
+                None => vec![vec![vec![(zx0, zy0), (zx1, zy0), (zx1, zy1), (zx0, zy1)]]],
+            };
 
             // ONE fractured polygon: KiCad's connectivity treats every
             // saved filled_polygon as its own island (overlapping strips
@@ -467,14 +491,76 @@ pub fn export_kicad_pcb_with_fills(
                 layer: plane_layer,
                 polys: polys.clone(),
             });
-            for pts in &polys {
-                zbuf.push_str(&format!("    (filled_polygon (layer \"{}\") (pts\n", layer_name));
-                for (x, y) in pts {
-                    zbuf.push_str(&format!("      (xy {x} {y})\n"));
+            // A regioned pour on a SIGNAL layer shares the layer with
+            // the blanket pour and with tracks, and the fill above is
+            // only what survives between them: often a small part of
+            // the region rect. Declaring the whole rect would make a
+            // KiCad refill void the blanket around the rect, not
+            // around the copper, and starve blanket pads at its rim.
+            // So the declared outline hugs the copper that ships: the
+            // union of the fill components' bounding boxes.
+            let zone_outlines = if thermal
+                && poly_boundary.is_none()
+                && net.plane_region.is_some()
+                && !polys.is_empty()
+            {
+                let boxes: Vec<(f64, f64, f64, f64)> = polys
+                    .iter()
+                    .filter(|pts| pts.len() >= 3)
+                    .map(|pts| {
+                        pts.iter().fold(
+                            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+                            |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)),
+                        )
+                    })
+                    .map(|b| (b.0.max(zx0), b.1.max(zy0), b.2.min(zx1), b.3.min(zy1)))
+                    .filter(|r| r.2 > r.0 && r.3 > r.1)
+                    .collect();
+                let u = rect_union_outlines(&boxes);
+                if u.is_empty() { zone_outlines } else { u }
+            } else {
+                zone_outlines
+            };
+            // Each fill component goes into the zone whose outline holds
+            // it (the first zone when none claims it).
+            let owner_of = |pts: &Vec<(f64, f64)>| -> usize {
+                if zone_outlines.len() < 2 {
+                    return 0;
                 }
-                zbuf.push_str("    ))\n");
+                let k = pts.len().max(1) as f64;
+                let cx = pts.iter().map(|p| p.0).sum::<f64>() / k;
+                let cy = pts.iter().map(|p| p.1).sum::<f64>() / k;
+                let probe = pts.first().copied().unwrap_or((cx, cy));
+                zone_outlines
+                    .iter()
+                    .position(|z| point_in_ring(&z[0], probe.0, probe.1))
+                    .or_else(|| {
+                        zone_outlines.iter().position(|z| point_in_ring(&z[0], cx, cy))
+                    })
+                    .unwrap_or(0)
+            };
+            let owners: Vec<usize> = polys.iter().map(owner_of).collect();
+            for (zi, rings) in zone_outlines.iter().enumerate() {
+                zbuf.push_str(&zhead);
+                for ring in rings {
+                    zbuf.push_str("    (polygon (pts\n");
+                    for (x, y) in ring {
+                        zbuf.push_str(&format!("      (xy {x} {y})\n"));
+                    }
+                    zbuf.push_str("    ))\n");
+                }
+                for (pts, _) in polys.iter().zip(&owners).filter(|(_, &o)| o == zi) {
+                    zbuf.push_str(&format!(
+                        "    (filled_polygon (layer \"{}\") (pts\n",
+                        layer_name
+                    ));
+                    for (x, y) in pts {
+                        zbuf.push_str(&format!("      (xy {x} {y})\n"));
+                    }
+                    zbuf.push_str("    ))\n");
+                }
+                zbuf.push_str("  )\n");
             }
-            zbuf.push_str("  )\n");
 
             // ── DUAL-LAYER GND POUR: fill the ROUTING face too ──
             // The hand-routed demo's GND zone spans BOTH copper faces —
@@ -2571,6 +2657,188 @@ fn kicad_starved_pads(
 }
 
 
+/// Even-odd point-in-polygon test on one closed ring.
+fn point_in_ring(ring: &[(f64, f64)], x: f64, y: f64) -> bool {
+    let mut inside = false;
+    let n = ring.len();
+    for i in 0..n {
+        let (x0, y0) = ring[i];
+        let (x1, y1) = ring[(i + 1) % n];
+        if (y0 > y) != (y1 > y) && x < x0 + (y - y0) * (x1 - x0) / (y1 - y0) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Outline of a UNION of axis-aligned rects, as rectilinear rings.
+/// One entry per connected piece of the union: its outer ring first,
+/// then any holes. Pieces that only touch at a corner count as
+/// separate. Rings carry corner vertices only, in a stable order.
+pub(crate) fn rect_union_outlines(
+    rects: &[(f64, f64, f64, f64)],
+) -> Vec<Vec<Vec<(f64, f64)>>> {
+    let mut xs: Vec<f64> = rects.iter().flat_map(|r| [r.0, r.2]).collect();
+    let mut ys: Vec<f64> = rects.iter().flat_map(|r| [r.1, r.3]).collect();
+    for v in [&mut xs, &mut ys] {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    }
+    if xs.len() < 2 || ys.len() < 2 {
+        return Vec::new();
+    }
+    let (nx, ny) = (xs.len() - 1, ys.len() - 1);
+    let mut cell = vec![false; nx * ny];
+    for j in 0..ny {
+        for i in 0..nx {
+            let cx = 0.5 * (xs[i] + xs[i + 1]);
+            let cy = 0.5 * (ys[j] + ys[j + 1]);
+            cell[j * nx + i] = rects
+                .iter()
+                .any(|r| cx > r.0 && cx < r.2 && cy > r.1 && cy < r.3);
+        }
+    }
+    // Edge-connected pieces.
+    let mut comp = vec![usize::MAX; nx * ny];
+    let mut ncomp = 0usize;
+    for start in 0..nx * ny {
+        if !cell[start] || comp[start] != usize::MAX {
+            continue;
+        }
+        let mut stack = vec![start];
+        comp[start] = ncomp;
+        while let Some(c) = stack.pop() {
+            let (i, j) = (c % nx, c / nx);
+            let mut visit = |k: usize| {
+                if cell[k] && comp[k] == usize::MAX {
+                    comp[k] = ncomp;
+                    stack.push(k);
+                }
+            };
+            if i > 0 {
+                visit(c - 1);
+            }
+            if i + 1 < nx {
+                visit(c + 1);
+            }
+            if j > 0 {
+                visit(c - nx);
+            }
+            if j + 1 < ny {
+                visit(c + nx);
+            }
+        }
+        ncomp += 1;
+    }
+    let at = |i: isize, j: isize| -> usize {
+        if i < 0 || j < 0 || i >= nx as isize || j >= ny as isize {
+            usize::MAX
+        } else {
+            comp[j as usize * nx + i as usize]
+        }
+    };
+    let mut out: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+    for k in 0..ncomp {
+        // Directed boundary edges on the vertex lattice, the piece on
+        // the LEFT of travel (y down: outer rings run clockwise on
+        // screen, holes the other way).
+        let mut edges: Vec<((usize, usize), (usize, usize))> = Vec::new();
+        for j in 0..ny as isize {
+            for i in 0..nx as isize {
+                if at(i, j) != k {
+                    continue;
+                }
+                let (iu, ju) = (i as usize, j as usize);
+                if at(i, j - 1) != k {
+                    edges.push(((iu, ju), (iu + 1, ju)));
+                }
+                if at(i + 1, j) != k {
+                    edges.push(((iu + 1, ju), (iu + 1, ju + 1)));
+                }
+                if at(i, j + 1) != k {
+                    edges.push(((iu + 1, ju + 1), (iu, ju + 1)));
+                }
+                if at(i - 1, j) != k {
+                    edges.push(((iu, ju + 1), (iu, ju)));
+                }
+            }
+        }
+        let mut used = vec![false; edges.len()];
+        let mut from: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (ei, e) in edges.iter().enumerate() {
+            from.entry(e.0).or_default().push(ei);
+        }
+        let mut outer: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut holes: Vec<Vec<(f64, f64)>> = Vec::new();
+        for e0 in 0..edges.len() {
+            if used[e0] {
+                continue;
+            }
+            let mut ring: Vec<(usize, usize)> = Vec::new();
+            let mut e = e0;
+            loop {
+                used[e] = true;
+                ring.push(edges[e].0);
+                let (a, b) = edges[e];
+                let dir = (b.0 as isize - a.0 as isize, b.1 as isize - a.1 as isize);
+                // At a corner-touch vertex two edges leave: take the
+                // turn that stays with the same cell (the right turn
+                // on screen for this winding), so rings never cross.
+                let next = from.get(&b).and_then(|c| {
+                    c.iter()
+                        .copied()
+                        .filter(|&x| !used[x] || x == e0)
+                        .max_by_key(|&x| {
+                            let d = (
+                                edges[x].1 .0 as isize - b.0 as isize,
+                                edges[x].1 .1 as isize - b.1 as isize,
+                            );
+                            dir.0 * d.1 - dir.1 * d.0
+                        })
+                });
+                match next {
+                    Some(x) if x != e0 => e = x,
+                    _ => break,
+                }
+            }
+            // Corner vertices only.
+            let m = ring.len();
+            let pts: Vec<(f64, f64)> = (0..m)
+                .filter(|&q| {
+                    let p = ring[(q + m - 1) % m];
+                    let c = ring[q];
+                    let n = ring[(q + 1) % m];
+                    !((p.0 == c.0 && c.0 == n.0) || (p.1 == c.1 && c.1 == n.1))
+                })
+                .map(|q| (xs[ring[q].0], ys[ring[q].1]))
+                .collect();
+            if pts.len() < 4 {
+                continue;
+            }
+            let area2: f64 = (0..pts.len())
+                .map(|q| {
+                    let (x0, y0) = pts[q];
+                    let (x1, y1) = pts[(q + 1) % pts.len()];
+                    x0 * y1 - x1 * y0
+                })
+                .sum();
+            if area2 > 0.0 {
+                outer.push(pts);
+            } else {
+                holes.push(pts);
+            }
+        }
+        // One edge-connected piece has exactly one outer ring.
+        if let Some(o) = outer.into_iter().next() {
+            let mut rings = vec![o];
+            rings.extend(holes);
+            out.push(rings);
+        }
+    }
+    out
+}
+
 /// Region membership for a regioned pour: the union of its
 /// placement-aware shape rects when present, else the single
 /// plane_region rect (None = whole layer).
@@ -3305,6 +3573,48 @@ pub(crate) fn plane_swallows(
 
 #[cfg(test)]
 mod union_tests {
+    fn ring_area(r: &[(f64, f64)]) -> f64 {
+        (0..r.len())
+            .map(|q| {
+                let (x0, y0) = r[q];
+                let (x1, y1) = r[(q + 1) % r.len()];
+                x0 * y1 - x1 * y0
+            })
+            .sum::<f64>()
+            / 2.0
+    }
+
+    #[test]
+    fn rect_union_outline_follows_the_real_shape() {
+        // An L: two overlapping rects, 10x4 and 4x10, sharing a 4x4 corner.
+        let u = super::rect_union_outlines(&[(0.0, 0.0, 10.0, 4.0), (0.0, 0.0, 4.0, 10.0)]);
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].len(), 1, "no holes");
+        assert_eq!(u[0][0].len(), 6, "an L has six corners");
+        assert!((ring_area(&u[0][0]) - 64.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rect_union_outline_splits_pieces_and_keeps_holes() {
+        // A square frame made of four bars (one hole) plus a far rect.
+        let u = super::rect_union_outlines(&[
+            (0.0, 0.0, 10.0, 2.0),
+            (0.0, 8.0, 10.0, 10.0),
+            (0.0, 0.0, 2.0, 10.0),
+            (8.0, 0.0, 10.0, 10.0),
+            (20.0, 0.0, 23.0, 3.0),
+        ]);
+        assert_eq!(u.len(), 2);
+        let frame = u.iter().find(|z| z.len() == 2).expect("frame with a hole");
+        assert!((ring_area(&frame[0]) - 100.0).abs() < 1e-9);
+        assert!((ring_area(&frame[1]) + 36.0).abs() < 1e-9, "hole winds the other way");
+        let lone = u.iter().find(|z| z.len() == 1).expect("separate piece");
+        assert!((ring_area(&lone[0]) - 9.0).abs() < 1e-9);
+        // Corner-touching squares are two pieces, not one pinched ring.
+        let d = super::rect_union_outlines(&[(0.0, 0.0, 1.0, 1.0), (1.0, 1.0, 2.0, 2.0)]);
+        assert_eq!(d.len(), 2);
+    }
+
     use super::*;
 
 

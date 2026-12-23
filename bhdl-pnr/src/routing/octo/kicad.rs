@@ -452,7 +452,9 @@ pub fn read_board(text: &str) -> Result<Board, String> {
                 };
                 let fill = node.find("fill");
                 let fills: Vec<Vec<Pt>> = node.find_all("filled_polygon").into_iter().map(pts_of).filter(|p| p.len() >= 3).collect();
-                for poly in node.find_all("polygon") {
+                // The first `polygon` is the outline; KiCad reads any
+                // further ones as holes in it.
+                for poly in node.find_all("polygon").into_iter().take(1) {
                     let pts = pts_of(poly);
                     if pts.len() >= 3 {
                         zones.push(Zone {
