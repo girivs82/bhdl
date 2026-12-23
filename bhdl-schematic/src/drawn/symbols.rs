@@ -117,7 +117,7 @@ pub struct Symbol {
 
 /// The shape a part gets when neither its entity nor the layout names one.
 fn class_shape(inst: &InstView) -> &'static str {
-    match inst.class.as_str() {
+    match inst.class.replace('-', "_").as_str() {
         "resistor" => "resistor",
         "capacitor" => "capacitor",
         "inductor" | "ferrite_bead" => "inductor",

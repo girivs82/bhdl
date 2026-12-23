@@ -121,12 +121,23 @@ The rules:
   capacitors and diodes are laid out. Rows are spaced so lanes never cross.
 - A regulator or protection IC takes its supply on the left and delivers on
   the right, with the inductor in line and its own capacitors on the rail.
-- A connector or small part (up to 8 pins) whose signals mostly go to one
-  larger part sits at the end of that part's lanes and is wired straight
-  across. A transistor driven by an IC pin sits at the end of that pin's
+- A part whose signals mostly go to one larger part (half of them; for an
+  IC of more than 8 pins also at least four) sits at the end of that
+  part's lanes and is wired straight across. A transistor driven by an IC pin sits at the end of that pin's
   lane.
 - A part between two pins of the same IC (a crystal, a boot capacitor)
-  stands between those pins' lanes.
+  stands between those pins' lanes; a pin moves to its partner's side for
+  it. A part to another signal net waits for the lane that reaches it with
+  a wire instead of hanging off the first lane with a label.
+- A net is a supply, declared or not, when every IC pin on it is a power
+  pin (by direction or by name: VCC, VDD, ...). It gets the supply symbol.
+- A ferrite, inductor or fuse between two supply rails is drawn in line
+  with a supply symbol at each end. A test point stands on its net's lane.
+- A two-pin connector or IC is a box, not a two-terminal symbol.
+- A decoupling capacitor is drawn in the cell of the part it belongs to:
+  the part whose name it shares (`u1_c1`, `c_gate`), the part it sits
+  inside, the only IC on its rail, or the one regulator that makes the
+  rail (up to six). Others form a bank per rail.
 - Feedback around an op-amp (an input tied to the output, or parts from
   the output back to an input) is drawn around the symbol.
 - Any other net that reaches another anchor ends in a named label.
@@ -137,39 +148,34 @@ The rules:
 - A block of the board's own hierarchy with four or more parts in it gets
   its own sheet. Inside a sheet, stages follow the signal from left to
   right.
+- A board that fits on one sheet (a taller one is allowed up to 40 parts)
+  is drawn on one sheet.
 - With more than one sheet, an Overview sheet comes first: every sheet as
   a block, power sheets on the left, and one vertical track per shared
   net. Past 16 shared signal nets it shows the supply rails only.
 
-It has been run over all 116 boards in `tests/circuits/realistic`: the 113
+It has been run over all 116 boards in `tests/circuits/realistic`: the 114
 that compile all verify.
 
 The result verifies and reads correctly pin by pin, but it does not show
-the board's structure as well as a drawn layout does. Known weak spots,
-from a survey of the 114 boards in `tests/circuits/realistic` that compile
-(47% of their nets come out fully wired; the rest carry a label or a
-supply symbol somewhere):
+the board's structure as well as a drawn layout does. Across the 114 boards
+in `tests/circuits/realistic` that compile, 54% of nets come out fully
+wired; the rest carry a label or a supply symbol somewhere. Known weak
+spots:
 
-- Small boards are split up. A board of a dozen parts can get an overview
-  and a sheet holding one part; 28 of the 104 boards with 25 parts or fewer
-  get more than one sheet.
-- Two large ICs that talk to each other are joined by labels, even when
-  they are the only two parts on the board.
-- A net that visits three or more parts is a label on all but one of them,
-  so chains such as a 555's timing resistors or an LED and its series
-  resistor are cut in two.
-- A supply net the board does not declare as power is treated as a signal:
-  its capacitors, pull-ups and LEDs line up along one long lane.
-- Every two-pin part without a shape of its own is drawn as a resistor
-  (ferrites, two-pin connectors); test points sit apart from their nets;
-  a load resistor across a rail is filed under decoupling.
-- Boxes are as tall as their lanes need, not as their pins need, and
-  connectors sit at the far end of long lanes, so sheets have a lot of
-  empty space.
+- A net that visits three or more parts in different cells is a label on
+  all but one of them.
+- A decoupling capacitor is drawn with a part only when the board says
+  which: it shares the part's name, sits inside it, or the part is the only
+  IC on the rail or the one regulator that makes it. The others stand in a
+  bank per rail.
+- Boxes are as tall as their lanes need, not as their pins need, so sheets
+  have a lot of empty space.
 - Signal flow is not ordered: an input can end up on the right.
 - The overview is a bus diagram, not a signal-flow drawing, and is where
   the wire crossings are.
 - Potentiometer networks (tone stacks) come out as one long chain.
+- A test point on a supply rail sits apart from it.
 
 Use it as a starting point or a fallback, not as the finished drawing.
 
