@@ -2563,9 +2563,6 @@ fn kicad_starved_pads(
         inside
     };
     let in_fill = |pt: (f64, f64)| -> bool { polys.iter().any(|p| pip(pt, p)) };
-    let orient = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> f64 {
-        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
-    };
     let mut out: Vec<(f64, f64)> = Vec::new();
     for comp in &board.components {
         let (co, sn) = (comp.theta.cos(), comp.theta.sin());
@@ -2614,38 +2611,13 @@ fn kicad_starved_pads(
                     contour.push((wx, wy));
                 }
             }
-            // Crossings per fill outline.
+            // Crossings per fill outline, counted on the exact rounded
+            // rect (see `outline_crossings`).
             let mut spokes = 0usize;
             for poly in polys {
-                let mut pts: Vec<(f64, f64)> = Vec::new();
-                let m = poly.len();
-                for k in 0..m {
-                    let (a, b) = (poly[k], poly[(k + 1) % m]);
-                    // bbox cull vs contour bbox
-                    for w in 0..contour.len() {
-                        let (c1, c2) =
-                            (contour[w], contour[(w + 1) % contour.len()]);
-                        let o1 = orient(a, b, c1);
-                        let o2 = orient(a, b, c2);
-                        let o3 = orient(c1, c2, a);
-                        let o4 = orient(c1, c2, b);
-                        if o1 * o2 < 0.0 && o3 * o4 < 0.0 {
-                            let t = o3 / (o3 - o4);
-                            let px = a.0 + t * (b.0 - a.0);
-                            let py = a.1 + t * (b.1 - a.1);
-                            if !pts
-                                .iter()
-                                .any(|&(qx2, qy2)| {
-                                    (qx2 - px).hypot(qy2 - py) < 1e-6
-                                })
-                            {
-                                pts.push((px, py));
-                            }
-                        }
-                    }
-                }
-                if pts.len() >= 2 {
-                    spokes += pts.len() / 2;
+                let c = outline_crossings(poly, (gx, gy), (co, sn), ix, iy, cr);
+                if c >= 2 {
+                    spokes += c / 2;
                 }
             }
             if spokes == 0 {
@@ -2688,6 +2660,89 @@ fn kicad_starved_pads(
     out
 }
 
+
+/// How many times the closed outline `poly` crosses the boundary of a
+/// rounded rect: centre `c`, rotation (cos, sin), core half-extents
+/// (ix, iy), corner radius `cr`.
+///
+/// Counted as inside/outside transitions of the outline against the
+/// exact shape, not as segment hits on a polygon drawn around it. The
+/// fill raster and the pad sit on related grids, so a fill edge quite
+/// often runs exactly through a corner of such a polygon; a strict
+/// segment test drops that hit, the pad reads as "one crossing = no
+/// contact", and a pad KiCad calls starved ships unflagged. Points on
+/// the boundary are skipped, so touching and collinear runs never
+/// count, the way KiCad excludes them.
+fn outline_crossings(
+    poly: &[(f64, f64)],
+    c: (f64, f64),
+    rot: (f64, f64),
+    ix: f64,
+    iy: f64,
+    cr: f64,
+) -> usize {
+    const EPS: f64 = 1e-6;
+    let local = |p: (f64, f64)| -> (f64, f64) {
+        let (dx, dy) = (p.0 - c.0, p.1 - c.1);
+        (dx * rot.0 + dy * rot.1, -dx * rot.1 + dy * rot.0)
+    };
+    // Signed distance to the rounded rect boundary (negative inside).
+    let sd = |q: (f64, f64)| -> f64 {
+        let (ax, ay) = (q.0.abs() - ix, q.1.abs() - iy);
+        let outside = ax.max(0.0).hypot(ay.max(0.0));
+        let inside = ax.max(ay).min(0.0);
+        outside + inside - cr
+    };
+    // +1 inside, -1 outside, 0 on the boundary.
+    let class = |d: f64| -> i8 {
+        if d < -EPS {
+            1
+        } else if d > EPS {
+            -1
+        } else {
+            0
+        }
+    };
+    let n = poly.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut flags: Vec<i8> = Vec::with_capacity(n);
+    for k in 0..n {
+        let (a, b) = (local(poly[k]), local(poly[(k + 1) % n]));
+        let (ca, cb) = (class(sd(a)), class(sd(b)));
+        if ca != 0 {
+            flags.push(ca);
+        }
+        // An edge with neither end inside can still cut through: the
+        // shape is convex, so the distance along the edge has a single
+        // minimum, found by ternary search.
+        if ca != 1 && cb != 1 {
+            let reach = ix + iy + cr;
+            let same_side = (a.0 > reach && b.0 > reach)
+                || (a.0 < -reach && b.0 < -reach)
+                || (a.1 > reach && b.1 > reach)
+                || (a.1 < -reach && b.1 < -reach);
+            if !same_side {
+                let at = |t: f64| sd((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+                let (mut lo, mut hi) = (0.0f64, 1.0f64);
+                for _ in 0..60 {
+                    let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+                    if at(m1) < at(m2) {
+                        hi = m2;
+                    } else {
+                        lo = m1;
+                    }
+                }
+                if class(at(0.5 * (lo + hi))) == 1 {
+                    flags.push(1);
+                }
+            }
+        }
+    }
+    let m = flags.len();
+    (0..m).filter(|&k| flags[k] != flags[(k + 1) % m]).count()
+}
 
 /// Even-odd point-in-polygon test on one closed ring.
 fn point_in_ring(ring: &[(f64, f64)], x: f64, y: f64) -> bool {
@@ -3614,6 +3669,37 @@ mod union_tests {
             })
             .sum::<f64>()
             / 2.0
+    }
+
+    #[test]
+    fn outline_crossings_counts_an_edge_through_a_corner_point() {
+        // A 0.3 mm bar reaching in from the east; its upper edge runs
+        // exactly along y = +iy, through the point where the straight
+        // side of the test outline meets its corner arc.
+        let (ix, iy, cr) = (0.925, 0.25, 0.15);
+        let bar = vec![(0.7, -0.05), (1.2, -0.05), (1.2, 0.25), (0.8, 0.25), (0.8, 0.1), (0.7, 0.1)];
+        assert_eq!(super::outline_crossings(&bar, (0.0, 0.0), (1.0, 0.0), ix, iy, cr), 2);
+        // The same bar seen by a pad turned a quarter turn and moved.
+        let turned: Vec<(f64, f64)> = bar.iter().map(|&(x, y)| (10.0 - y, 20.0 + x)).collect();
+        assert_eq!(
+            super::outline_crossings(&turned, (10.0, 20.0), (0.0, 1.0), ix, iy, cr),
+            2
+        );
+    }
+
+    #[test]
+    fn outline_crossings_ignores_touching_and_counts_pass_through() {
+        let (ix, iy, cr) = (0.925, 0.25, 0.15);
+        // Runs along the outside of the east side without entering.
+        let touch = vec![(1.075, -1.0), (2.0, -1.0), (2.0, 1.0), (1.075, 1.0)];
+        assert_eq!(super::outline_crossings(&touch, (0.0, 0.0), (1.0, 0.0), ix, iy, cr), 0);
+        // A long strip across the whole pad: in on one side, out on the
+        // other, twice (both long edges), with no vertex inside.
+        let strip = vec![(-3.0, -0.1), (3.0, -0.1), (3.0, 0.1), (-3.0, 0.1)];
+        assert_eq!(super::outline_crossings(&strip, (0.0, 0.0), (1.0, 0.0), ix, iy, cr), 4);
+        // Far away.
+        let far = vec![(5.0, 5.0), (6.0, 5.0), (6.0, 6.0)];
+        assert_eq!(super::outline_crossings(&far, (0.0, 0.0), (1.0, 0.0), ix, iy, cr), 0);
     }
 
     #[test]
