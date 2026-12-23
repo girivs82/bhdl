@@ -12906,11 +12906,67 @@ fn solve_channel_miniboard(
             seed.wrapping_add(attempt as u64),
             *pad_sep,
         );
-        if got.is_some() {
+        if let Some(first) = got {
             if attempt > 0 {
                 info!("channel mini-solve: certified on negotiation attempt {}", attempt + 1);
             }
-            return got;
+            // BEST OF SEVERAL: the certificate is copied into every
+            // sibling column, so each via and each millimetre of detour
+            // in it is paid once per channel. The first certified solve
+            // is one draw of the small problem (measured on the mixer:
+            // eight seeds of one channel gave 15..26 vias, 662..1047mm);
+            // further seeds are cheap next to the board. The score is
+            // the octo router's own: copper length plus its via cost.
+            let tries: usize = std::env::var("BHDL_PNR_CHANNEL_TRIES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4)
+                .max(1);
+            let via_mm = crate::routing::octo::route::Params::default().via_cost;
+            let cost = |c: &CertifiedChannel| -> (usize, f64, f64) {
+                let vias: usize = c.routes.iter().map(|(_, r)| r.vias.len()).sum();
+                let len: f64 = c
+                    .routes
+                    .iter()
+                    .flat_map(|(_, r)| r.segments.iter())
+                    .map(|sg| {
+                        ((sg.end.0 - sg.start.0).powi(2) + (sg.end.1 - sg.start.1).powi(2))
+                            .sqrt()
+                    })
+                    .sum();
+                (vias, len, len + vias as f64 * via_mm)
+            };
+            let mut best = first;
+            let mut best_cost = cost(&best);
+            let first_cost = best_cost;
+            for t in 1..tries {
+                let alt_seed = seed
+                    .wrapping_add(attempt as u64)
+                    .wrapping_add((t as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let Some(alt) = solve_channel_miniboard_attempt(
+                    board,
+                    free_members,
+                    region,
+                    config,
+                    alt_seed,
+                    *pad_sep,
+                ) else {
+                    continue;
+                };
+                let c = cost(&alt);
+                debug!("channel mini-solve: try {t}: {} via(s) {:.0}mm", c.0, c.1);
+                if c.2 < best_cost.2 - 1e-6 {
+                    best = alt;
+                    best_cost = c;
+                }
+            }
+            if tries > 1 {
+                info!(
+                    "channel mini-solve: best of {tries}: {} via(s) {:.0}mm (first solve {} via(s) {:.0}mm)",
+                    best_cost.0, best_cost.1, first_cost.0, first_cost.1
+                );
+            }
+            return Some(best);
         }
     }
     None

@@ -18,7 +18,7 @@ mod geom;
 mod index;
 mod kicad;
 mod pour;
-mod route;
+pub(crate) mod route;
 mod sexpr;
 mod tidy;
 
