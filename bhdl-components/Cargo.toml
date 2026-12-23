@@ -28,6 +28,10 @@ thiserror = "1.0"
 # S-expression parsing for KiCad
 sexp = "1.1"
 
+# Shape import: the common shape types, and an XML reader for SVG
+bhdl-common = { path = "../bhdl-common" }
+xml-rs = "0.8"
+
 # Math for component selection
 ordered-float = "4.0"
 

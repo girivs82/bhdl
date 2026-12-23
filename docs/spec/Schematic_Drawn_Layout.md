@@ -188,7 +188,40 @@ on the one it does not fit.
 Unknown keys in a layout file are rejected, so a misspelt field cannot
 silently draw nothing.
 
-## 5. Not done yet
+## 5. Importing a shape
+
+`bhdl-import-shape` converts someone else's drawing into a `shape` block.
+It is an authoring aid: it prints BHDL for a person to review and commit.
+Nothing reads KiCad or SVG files when a schematic is built.
+
+```text
+bhdl-import-shape kicad Device.kicad_sym                 # list the symbols
+bhdl-import-shape kicad Device.kicad_sym --symbol R --rotate 270 --name resistor
+bhdl-import-shape svg relay.svg --name relay --pin 1@0,10 --pin 2@60,10
+```
+
+* **KiCad** (`.kicad_sym`): one unit of one symbol (`--unit`, default 1),
+  with what KiCad shares between units. Millimetres with y up become
+  50 mil grid units with y down. A pin takes its KiCad name, or its
+  number when the name is blank or repeated; its lead is the KiCad pin
+  line. KiCad draws two-terminal parts upright, so `--rotate 270` lays
+  one flat with pin 1 on the left. Closed outlines come in unfilled.
+  The De Morgan body style is not read.
+* **SVG**: `line`, `polyline`, `polygon`, `rect`, `circle`, `path` (lines
+  and Bézier curves, flattened) and `text`. `--scale` is drawing units
+  per grid unit (default 10). Pins come from `--pin NAME@x,y` or from
+  elements whose id is `pin-NAME`. Transforms, ellipses and arc path
+  commands are refused or skipped with a note, so flatten the drawing first.
+* Both: `--rename OLD=NEW` for a pin, `--name`, `-o file`. A pin that
+  would land off the grid is an error, and so is a result that does not
+  read back as valid BHDL (a pin named after a reserved word, such as
+  `in`, needs `--rename`).
+
+Mind the licence of what you import. KiCad's own libraries are
+CC-BY-SA 4.0 with an exception for designs that use them, so check that
+it suits the library you are committing a converted symbol to.
+
+## 6. Not done yet
 
 * **Stale layouts.** When the board changes after the layout was written,
   verification fails loudly. The follow-up is a truthful fallback — draw
@@ -196,8 +229,7 @@ silently draw nothing.
   hand-off to the agent to redraw only the affected block.
 * **Symbol library** is small (two-terminal parts, FETs, BJTs, op-amps);
   a part with no shape is a box. A `symbol` block cannot yet draw several
-  physical pins as one (a layout's `"GND=GND1,GND2"` can), and there is no
-  importer yet that turns an SVG or a KiCad symbol into a `shape` block.
+  physical pins as one (a layout's `"GND=GND1,GND2"` can).
 * **Overview blocks** are plain boxes; they do not link to their sheets
   in the HTML view, and the overview does not show board ports.
 * **KiCad export.** The resolved geometry (parts, pin points, segments,

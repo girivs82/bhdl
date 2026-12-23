@@ -179,3 +179,90 @@ impl SymbolDefinition {
         map
     }
 }
+
+/// A coordinate as shape source text: at most two decimals, no trailing zeros.
+fn shape_num(v: f64) -> String {
+    let r = (v * 100.0).round() / 100.0;
+    let r = if r == 0.0 { 0.0 } else { r };
+    format!("{r}")
+}
+
+fn shape_pt(p: [f64; 2]) -> String {
+    format!("({}, {})", shape_num(p[0]), shape_num(p[1]))
+}
+
+impl ShapeDefinition {
+    /// The shape as a BHDL `shape` block, ready to paste into a library file.
+    pub fn to_bhdl(&self) -> String {
+        let path = |pts: &[[f64; 2]]| pts.iter().map(|p| shape_pt(*p)).collect::<Vec<_>>().join(" -> ");
+        let fill = |f: bool| if f { " fill" } else { "" };
+        let mut out = format!("shape {} {{\n", self.name);
+        for pin in &self.pins {
+            out.push_str(&format!("    pin {} at ({}, {})", pin.name, pin.at[0], pin.at[1]));
+            if pin.lead.len() > 1 {
+                out.push_str(&format!(" lead {}", path(&pin.lead[1..])));
+            }
+            if pin.optional {
+                out.push_str(" optional");
+            }
+            out.push_str(";\n");
+        }
+        for prim in &self.prims {
+            let line = match prim {
+                ShapePrim::Line { pts, closed: false, .. } => format!("line {}", path(pts)),
+                ShapePrim::Line { pts, closed: true, fill: f } => format!("polygon {}{}", path(pts), fill(*f)),
+                ShapePrim::Rect { a, b, fill: f } => format!("rect {} {}{}", shape_pt(*a), shape_pt(*b), fill(*f)),
+                ShapePrim::Circle { c, r, fill: f } => format!("circle {} r {}{}", shape_pt(*c), shape_num(*r), fill(*f)),
+                ShapePrim::Arc { c, r, from, to } => {
+                    format!("arc {} r {} from {} to {}", shape_pt(*c), shape_num(*r), shape_num(*from), shape_num(*to))
+                }
+                ShapePrim::Text { at, text } => format!("text {} \"{}\"", shape_pt(*at), text.replace('"', "'")),
+            };
+            out.push_str(&format!("    {line};\n"));
+        }
+        if let Some(b) = self.bounds {
+            out.push_str(&format!("    bounds {} {};\n", shape_pt([b[0], b[1]]), shape_pt([b[2], b[3]])));
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    /// The shape turned clockwise on paper by a multiple of 90 degrees.
+    pub fn rotated(&self, degrees: i32) -> Self {
+        let turns = degrees.rem_euclid(360) / 90;
+        let turn = |p: [f64; 2]| {
+            let (mut x, mut y) = (p[0], p[1]);
+            for _ in 0..turns {
+                (x, y) = (-y, x);
+            }
+            [x, y]
+        };
+        let mut out = self.clone();
+        for pin in &mut out.pins {
+            let q = turn([pin.at[0] as f64, pin.at[1] as f64]);
+            pin.at = [q[0].round() as i32, q[1].round() as i32];
+            pin.lead.iter_mut().for_each(|p| *p = turn(*p));
+        }
+        for prim in &mut out.prims {
+            match prim {
+                ShapePrim::Line { pts, .. } => pts.iter_mut().for_each(|p| *p = turn(*p)),
+                ShapePrim::Rect { a, b, .. } => {
+                    *a = turn(*a);
+                    *b = turn(*b);
+                }
+                ShapePrim::Circle { c, .. } => *c = turn(*c),
+                ShapePrim::Arc { c, from, to, .. } => {
+                    *c = turn(*c);
+                    *from += 90.0 * turns as f64;
+                    *to += 90.0 * turns as f64;
+                }
+                ShapePrim::Text { at, .. } => *at = turn(*at),
+            }
+        }
+        if let Some(b) = out.bounds {
+            let (p, q) = (turn([b[0], b[1]]), turn([b[2], b[3]]));
+            out.bounds = Some([p[0].min(q[0]), p[1].min(q[1]), p[0].max(q[0]), p[1].max(q[1])]);
+        }
+        out
+    }
+}

@@ -165,3 +165,25 @@ fn overview_blocks_are_checked_like_any_other_wiring() {
     assert!(!ok, "a block pin for a net the sheet does not share must fail");
     assert!(log.contains("USB_DP"), "{log}");
 }
+
+#[test]
+fn an_imported_kicad_symbol_draws_and_verifies() {
+    // Convert KiCad's resistor into a `shape`, lay it flat like the stdlib
+    // one, and let the board use it in place of the library resistor.
+    let root = workspace_root();
+    let out = Command::new(env!("CARGO_BIN_EXE_bhdl-import-shape"))
+        .current_dir(&root)
+        .args(["kicad", "bhdl-components/sample_data/basic_components.kicad_sym"])
+        .args(["--symbol", "R", "--rotate", "270", "--name", "resistor"])
+        .output()
+        .expect("spawn bhdl-import-shape");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let shape = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(shape.contains("shape resistor {"), "{shape}");
+    assert!(shape.contains("pin 1 at (-3, 0)") && shape.contains("pin 2 at (3, 0)"), "{shape}");
+
+    let (dir, board) = stage_with("bhdl_drawn_imported", &layout(), &format!("\n{shape}"));
+    let (ok, log) = run(&dir, &board);
+    assert!(ok, "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist"), "{log}");
+}

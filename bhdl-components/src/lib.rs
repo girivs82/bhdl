@@ -8,6 +8,7 @@
 pub mod database;
 pub mod cache;
 pub mod kicad;
+pub mod shape_import;
 pub mod supplier;
 pub mod synthesis;
 pub mod search;
