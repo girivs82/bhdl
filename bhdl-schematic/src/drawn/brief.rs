@@ -34,6 +34,22 @@ pub struct InstView {
     #[serde(skip)]
     pub attrs: BTreeMap<String, String>,
     pub pins: BTreeMap<String, PinView>,
+    /// How the part is drawn when its symbol is a shape and not a box: one
+    /// entry per unit, with each pin's place relative to the part's `at`
+    /// (unrotated, grid units). Empty for boxes and for two-pin parts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<ShapeView>,
+}
+
+/// One drawn shape of a part: the whole part, or one unit of it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShapeView {
+    /// Unit name to give as the placement's `unit`; absent for a
+    /// single-symbol part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Pin name → [x, y] of the pin's end.
+    pub pins: BTreeMap<String, [i32; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,6 +148,7 @@ pub fn net_view(netlist: &Netlist, board: &str) -> NetView {
                 hints,
                 attrs: inst.attributes.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 pins,
+                shapes: Vec::new(),
             },
         );
     }

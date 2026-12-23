@@ -301,6 +301,7 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView, lib: &SymbolLibrary) -> Res
             hints: BTreeMap::new(),
             attrs: BTreeMap::new(),
             pins,
+            shapes: Vec::new(),
         });
     }
     resolve_with(layout, &with_blocks, view, lib)

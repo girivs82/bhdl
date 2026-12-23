@@ -62,6 +62,11 @@ bhdl board.bhdl visualize --drawn out/board.svg      # one SVG per sheet + out/b
 # 4. read the report, look at the sheets, repeat
 ```
 
+The brief lists every instance with its pins and nets. A part whose
+library symbol is a shape (not a box) also carries `shapes`: one entry per
+drawable unit with each pin's offset from the placement point, in grid
+units, so a layout can be computed without knowing the symbol library.
+
 The intended author is a coding agent run on demand (it can read the
 brief, write the file, run step 3 and look at the result), not an API call
 from inside the compiler.

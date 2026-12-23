@@ -478,6 +478,42 @@ fn xf(p: [f64; 2], rot: i32, flip: bool) -> [f64; 2] {
 /// of the part's `symbol` block that the layout's `unit` names; the block's
 /// `body` (the one whose `when` matches the instance, else the plain one);
 /// a box with the block's pin sides; the shape for the part's class; a box.
+/// The shapes a part is drawn with when it is not a box: one per unit of
+/// its symbol, or one for the whole part. This is what the layout brief
+/// tells an author (or a layout program) about where the pins will be.
+pub fn shapes_of(name: &str, inst: &InstView, lib: &SymbolLibrary) -> Vec<super::brief::ShapeView> {
+    if inst.pins.len() < 3 {
+        return Vec::new();
+    }
+    let units: Vec<Option<String>> = match lib.symbol_for(&inst.entity) {
+        Some(d) if !d.units.is_empty() => d.units.iter().map(|u| Some(u.label.clone())).collect(),
+        _ => vec![None],
+    };
+    let mut out = Vec::new();
+    for unit in units {
+        let place = PartPlace {
+            inst: name.to_string(),
+            at: super::layout::Pt::Abs([0, 0]),
+            rot: 0,
+            flip: false,
+            symbol: None,
+            pins: None,
+            w: None,
+            map: BTreeMap::new(),
+            unit: unit.clone(),
+            unused: None,
+            label: None,
+        };
+        if let Ok(sym) = build(inst, &place, [0, 0], lib) {
+            if !sym.is_box {
+                let pins = sym.pins.iter().flat_map(|p| p.names.iter().map(move |n| (n.clone(), p.at))).collect();
+                out.push(super::brief::ShapeView { unit, pins });
+            }
+        }
+    }
+    out
+}
+
 pub fn build(inst: &InstView, place: &PartPlace, at: [i32; 2], lib: &SymbolLibrary) -> Result<Symbol, String> {
     if place.rot % 90 != 0 {
         return Err(format!("rot must be a multiple of 90, got {}", place.rot));
@@ -617,6 +653,7 @@ mod tests {
                 hints: BTreeMap::new(),
                 attrs: BTreeMap::new(),
                 pins: BTreeMap::new(),
+                shapes: Vec::new(),
             };
             assert!(lib.shapes.contains_key(class_shape(&inst)), "class {class} names a missing shape");
         }

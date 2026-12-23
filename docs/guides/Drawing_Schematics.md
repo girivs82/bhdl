@@ -94,13 +94,25 @@ scripts/schematic_authoring/auto.sh <board>
 ```
 
 `auto_layout.py` lays a board out from its brief with no model and no hand
-work, into `tests/scratch/auto/`. Every part with three or more pins
-becomes a box; each signal pin gets its own horizontal lane on which its
-resistors, capacitors and diodes are laid out; rows are spaced so lanes
-never cross; nets that reach another box end in a named label. The result
-verifies and reads correctly pin by pin, but it does not show the board's
-structure: a regulator's power path is broken into labels, there are no
-functional sheets, and every multi-pin part is a box. Use it as a
+work, into `tests/scratch/auto/`. Its rules:
+
+- Every part with three or more pins is an anchor. A transistor or an
+  op-amp unit is drawn with its stdlib symbol (the brief lists each
+  shape's pin positions under `shapes`); anything else is a box.
+- Each signal pin gets its own horizontal lane on which its resistors,
+  capacitors and diodes are laid out. Rows are spaced so lanes never cross.
+- A regulator or protection IC takes its supply on the left and delivers on
+  the right, with the inductor in line and its own capacitors on the rail.
+- A connector or small part (up to 8 pins) whose signals mostly go to one
+  larger part sits at the end of that part's lanes and is wired straight
+  across. A transistor driven by an IC pin sits at the end of that pin's
+  lane.
+- Any other net that reaches another anchor ends in a named label.
+
+The result verifies and reads correctly pin by pin, but it does not show
+the board's structure the way a drawn layout does: there are no functional
+sheets, links between two large ICs are labels, and a part between two
+pins of the same IC (a boot capacitor) is a labelled spur. Use it as a
 starting point or a fallback, not as the finished drawing. It is a
 prototype in Python; the checker and renderer it relies on are the real
 ones.
