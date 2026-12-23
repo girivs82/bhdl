@@ -33,6 +33,11 @@ entity LM393(part_no: string = "LM393DR") {
     pin GND: ground;           //                                (pin 4)
     pin VCC: power in;         //                                (pin 8)
 
+    // PINOUT: package pad of every pin, from the (pin N) notes on
+    // the declarations above. The layout engine pairs pins to pads
+    // by this table; declaration order (by port) is not pad order.
+    attribute pin_pads = "OUT_A=1,IN_A_N=2,IN_A_P=3,GND=4,IN_B_P=5,IN_B_N=6,OUT_B=7,VCC=8";
+
     attribute component_class = "comparator";
     attribute part_number     = part_no;
     attribute datasheet       = "TI SLCS005";

@@ -131,6 +131,11 @@ entity ATmega328P_DIP28(part_no: string = "ATMEGA328P-PU") {
         reset  = PC6;   // pin 1  /RESET
     }
 
+    // PINOUT: package pad of every pin, from the (pin N) notes on
+    // the declarations above. The layout engine pairs pins to pads
+    // by this table; declaration order (by port) is not pad order.
+    attribute pin_pads = "PC6=1,PD0=2,PD1=3,PD2=4,PD3=5,PD4=6,VCC=7,GND1=8,PB6=9,PB7=10,PD5=11,PD6=12,PD7=13,PB0=14,PB1=15,PB2=16,PB3=17,PB4=18,PB5=19,AVCC=20,AREF=21,GND2=22,PC0=23,PC1=24,PC2=25,PC3=26,PC4=27,PC5=28";
+
     attribute component_class = "microcontroller";
     attribute i_supply        = 12mA;   // active, 16 MHz / 5 V (datasheet typ)
     attribute family          = "AVR";

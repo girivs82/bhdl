@@ -30,6 +30,11 @@ entity LMV358(part_no: string = "LMV358IDGKR") {
 
     // Every number verified against the FETCHED TI datasheet
     // (SLOS263Y, §6.8 VCC+ = 5 V table, 25 degC).
+    // PINOUT: package pad of every pin, from the (pin N) notes on
+    // the declarations above. The layout engine pairs pins to pads
+    // by this table; declaration order (by port) is not pad order.
+    attribute pin_pads = "OUT_A=1,IN_A_N=2,IN_A_P=3,V_MINUS=4,IN_B_P=5,IN_B_N=6,OUT_B=7,V_PLUS=8";
+
     attribute component_class    = "opamp";
     attribute datasheet          = "TI SLOS263Y";
     attribute open_loop_gain     = 100000;   // AVD 100 V/mV typ

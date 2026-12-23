@@ -113,6 +113,11 @@ entity ATmega32U4_TQFP44(part_no: string = "ATMEGA32U4-AU") {
         RESET = RESET;
     }
 
+    // PINOUT: package pad of every pin, from the (pin N) notes on
+    // the declarations above. The layout engine pairs pins to pads
+    // by this table; declaration order (by port) is not pad order.
+    attribute pin_pads = "PE6=1,UVCC=2,D_N=3,D_P=4,UGND=5,UCAP=6,VBUS=7,PB0=8,PB1=9,PB2=10,PB3=11,PB7=12,RESET=13,VCC=14,GND=15,XTAL2=16,XTAL1=17,PD0=18,PD1=19,PD2=20,PD3=21,PD5=22,GND1=23,AVCC=24,PD4=25,PD6=26,PD7=27,PB4=28,PB5=29,PB6=30,PC6=31,PC7=32,PE2=33,VCC1=34,GND2=35,PF7=36,PF6=37,PF5=38,PF4=39,PF1=40,PF0=41,AREF=42,GND3=43,AVCC1=44,PAD=45";
+
     attribute component_class = "microcontroller";
     attribute family          = "AVR";
     attribute architecture    = "8-bit RISC";

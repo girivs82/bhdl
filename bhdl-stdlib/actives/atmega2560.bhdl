@@ -183,6 +183,11 @@ entity ATmega2560_TQFP100(part_no: string = "ATMEGA2560-16AU") {
         RESET = RESET;
     }
 
+    // PINOUT: package pad of every pin, from the (pin N) notes on
+    // the declarations above. The layout engine pairs pins to pads
+    // by this table; declaration order (by port) is not pad order.
+    attribute pin_pads = "PG5=1,PE0=2,PE1=3,PE2=4,PE3=5,PE4=6,PE5=7,PE6=8,PE7=9,VCC=10,GND=11,PH0=12,PH1=13,PH2=14,PH3=15,PH4=16,PH5=17,PH6=18,PB0=19,PB1=20,PB2=21,PB3=22,PB4=23,PB5=24,PB6=25,PB7=26,PH7=27,PG3=28,PG4=29,RESET=30,VCC1=31,GND1=32,XTAL2=33,XTAL1=34,PL0=35,PL1=36,PL2=37,PL3=38,PL4=39,PL5=40,PL6=41,PL7=42,PD0=43,PD1=44,PD2=45,PD3=46,PD4=47,PD5=48,PD6=49,PD7=50,PG0=51,PG1=52,PC0=53,PC1=54,PC2=55,PC3=56,PC4=57,PC5=58,PC6=59,PC7=60,VCC2=61,GND2=62,PJ0=63,PJ1=64,PJ2=65,PJ3=66,PJ4=67,PJ5=68,PJ6=69,PG2=70,PA7=71,PA6=72,PA5=73,PA4=74,PA3=75,PA2=76,PA1=77,PA0=78,PJ7=79,VCC3=80,GND3=81,PK7=82,PK6=83,PK5=84,PK4=85,PK3=86,PK2=87,PK1=88,PK0=89,PF7=90,PF6=91,PF5=92,PF4=93,PF3=94,PF2=95,PF1=96,PF0=97,AREF=98,AGND=99,AVCC=100";
+
     attribute component_class = "microcontroller";
     attribute family          = "AVR";
     attribute architecture    = "8-bit RISC";

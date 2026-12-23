@@ -183,6 +183,11 @@ entity STM32F103Cx(
         RX = PB11;
     }
 
+    // PINOUT: package pad of every pin, from the (pin N) notes on
+    // the declarations above. The layout engine pairs pins to pads
+    // by this table; declaration order (by port) is not pad order.
+    attribute pin_pads = "VBAT=1,PC13=2,PC14=3,PC15=4,PD0=5,PD1=6,NRST=7,VSSA=8,VDDA=9,PA0=10,PA1=11,PA2=12,PA3=13,PA4=14,PA5=15,PA6=16,PA7=17,PB0=18,PB1=19,PB2=20,PB10=21,PB11=22,VSS_1=23,VDD_1=24,PB12=25,PB13=26,PB14=27,PB15=28,PA8=29,PA9=30,PA10=31,PA11=32,PA12=33,PA13=34,VSS_2=35,VDD_2=36,PA14=37,PA15=38,PB3=39,PB4=40,PB5=41,PB6=42,PB7=43,BOOT0=44,PB8=45,PB9=46,VSS_3=47,VDD_3=48";
+
     attribute component_class = "microcontroller";
     attribute family          = "STM32F1";
     attribute architecture    = "ARM Cortex-M3";
