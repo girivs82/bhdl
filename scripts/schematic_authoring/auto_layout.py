@@ -26,13 +26,16 @@ Method ("banded fan-out"):
   larger anchor is drawn at the end of that anchor's lanes, pin facing
   pin, and wired straight across. A transistor whose gate or base is
   driven by an anchor pin is drawn at the end of that pin's lane.
+* A part between two pins of one anchor (a crystal, a boot capacitor)
+  stands between those pins' lanes, which are made neighbours.
 * Any other net that reaches another anchor ends in a named label. Parts
   between two rails (decoupling) hang on their owner's supply lane, or
   form a bank under the anchor whose name they share, or on a last sheet.
 * Cells (an anchor with everything around it) are sorted into functional
   groups: the circuits that make or switch a supply rail, then one group
   per large IC with the cells that share most signal nets with it. Each
-  group is packed in rows onto its own sheet or sheets.
+  group is packed in rows onto its own sheet or sheets. An overview sheet
+  with every sheet as a block and the nets they share comes first.
 """
 import json
 import re
@@ -183,11 +186,13 @@ class Layouter:
         cell.flags.append(dict(at=pt(cursor), net=net, len=3))
         return cursor + 4, 7, down
 
-    def lane(self, cell, net, ref, s, n_pins, owner=None, own_nets=(), joined=0, shift=0):
+    def lane(self, cell, net, ref, s, n_pins, owner=None, own_nets=(), joined=0, shift=0, tap=False):
         """Lay the two-pin parts of `net` along a lane leaving pin `ref`
         towards `s` (+1 right, -1 left). `joined` pins of another part will
         be wired to the lane's end by the caller, so the lane stays on its
         net and ends bare. `shift` moves the lane up or down from its pin.
+        `tap` leaves a corner near the pin for a part the caller hangs
+        between this lane and its neighbour.
         Returns (length, up, down)."""
         def pt(dx, dy=0):
             return ref if dx == 0 and dy + shift == 0 else '%s@%d,%d' % (ref, s * dx, dy + shift)
@@ -198,9 +203,14 @@ class Layouter:
             main += ['%s@%d,0' % (ref, s * 2), pt(2)]
             cursor = 2
         drawn = n_pins + joined
+        if tap:
+            main.append(pt(4))
+            cursor, drawn = 10, drawn + 1
         if owner and net in self.rail and not self.is_gnd(net) and not joined:
             return self.rail_tail(cell, net, pt, main, cursor, owner)
         if (net in self.owned or net in self.rail) and not joined:
+            if tap:
+                main.append(pt(cursor))
             if len(main) > 1:
                 cell.wires.append(main)
             cell.flags.append(dict(at=pt(cursor), net=net, style='label', dir=side, len=3))
@@ -341,6 +351,22 @@ class Layouter:
             left.sort(key=lambda e: e[1] not in self.rail)
             right.sort(key=lambda e: e[1] not in self.rail)
 
+        # A part between two pins of this box (a crystal, a boot capacitor)
+        # stands between their lanes, which are made neighbours.
+        bridges, used = [], set()
+        for side in (left, right):
+            at = {e[1]: e for e in side if e[1] not in self.rail}
+            for c in sorted(self.two, key=natural):
+                (p1, n1), (p2, n2) = self.two[c]
+                if c in self.placed or n1 == n2 or n1 not in at or n2 not in at or {n1, n2} & used:
+                    continue
+                a, b = sorted((at[n1], at[n2]), key=side.index)
+                side.remove(b)
+                side.insert(side.index(a) + 1, b)
+                used |= {n1, n2}
+                self.placed.add(c)
+                bridges.append((c, a, b, -1 if side is left else 1))
+
         # Lanes, busiest net first, so that a net is drawn on the pin that
         # sits on it and not reached through a neighbour's part.
         own_nets = {e[1] for e in ents if e[1] not in self.rail}
@@ -353,9 +379,13 @@ class Layouter:
         built = {}
         for e, s, k in sorted(todo, key=busy):
             sub = Cell(name)
-            ln, up, down = self.lane(sub, e[1], '%s.%s' % (name, e[2][0]), s, len(e[2]), name, own_nets - {e[1]}, joined=k)
+            ln, up, down = self.lane(sub, e[1], '%s.%s' % (name, e[2][0]), s, len(e[2]), name, own_nets - {e[1]}, joined=k, tap=e[1] in used)
             built[e[1]] = [sub, ln, up, down]
             cell.merge(sub, 0, 0)
+
+        for c, a, b, sd in bridges:
+            built[a[1]][3] = max(built[a[1]][3], 5)
+            built[b[1]][2] = max(built[b[1]][2], 5)
 
         # Satellites: each needs its rows to be as tall as it is.
         sat_cells = {}
@@ -397,6 +427,15 @@ class Layouter:
         for e in bottom:
             cell.flags.append(dict(at='%s.%s' % (name, e[2][0]), net=e[1], len=2))
         rlen = max([built[e[1]][1] for e in right] + [0])
+        ly = {e[1]: y for e, y in zip(left, lys)}
+        for c, a, b, sd in bridges:
+            ys = ly if sd < 0 else ry
+            gap = ys[b[1]] - ys[a[1]]
+            pa, pb, _, first = self.ends(c, a[1])
+            ra, rb = '%s.%s' % (name, a[2][0]), '%s.%s' % (name, b[2][0])
+            cell.parts.append(dict(inst=c, at='%s@%d,%d' % (ra, sd * 4, gap // 2), rot=90 if first else 270))
+            cell.wires.append(['%s@%d,0' % (ra, sd * 4), '%s.%s' % (c, pa)])
+            cell.wires.append(['%s@%d,0' % (rb, sd * 4), '%s.%s' % (c, pb)])
         y1 = h + (8 if bottom else 4)
         for b, g in groups:
             reach = max(built[e[1]][1] for e in g) + 4
@@ -747,12 +786,15 @@ class Layouter:
                 x, row_h = x + w + 4, max(row_h, h)
         flush()
         out = []
-        seen = {}
+        seen, names = {}, set()
         for n, (name, placed) in enumerate(sheets):
             seen[name] = seen.get(name, 0) + 1
             width = max(px + w for _, _, _, px, _, w, _ in placed) + 8
             height = max(py + h for _, _, _, _, py, _, h in placed) + 16
-            title = '%d · %s' % (n + 1, self.group_title(name, placed, seen[name]))
+            title = self.group_title(name, placed, seen[name])
+            while title in names:
+                title += ' ·'
+            names.add(title)
             sh = Sheet(title, [max(width, 60), max(height, 40)])
             for c, ox, oy, px, py, w, h in placed:
                 mv = lambda p: [p[0] + ox, p[1] + oy] if isinstance(p, list) else p
@@ -768,8 +810,61 @@ class Layouter:
                     g = dict(f)
                     g['at'] = mv(g['at'])
                     sh.d['flags'].append(g)
+            sh.power = name == 'power'
             out.append(sh)
-        return out
+        return self.overview(out) + out
+
+    def overview(self, sheets):
+        """A first sheet with every other sheet as a block and the nets they
+        share: power sheets on the left, the rest on the right, pins facing
+        a channel in which each net has one vertical track."""
+        if len(sheets) < 2:
+            return []
+        on = {}
+        for sh in sheets:
+            for p in sh.d['parts']:
+                only = next((set(v['pins']) for v in self.shaped.get(p['inst'], []) if p.get('unit') and v.get('unit') == p['unit']), None)
+                for k, v in self.inst[p['inst']]['pins'].items():
+                    if v.get('net') and not self.is_gnd(v['net']) and (only is None or k in only):
+                        on.setdefault(v['net'], set()).add(sh.d['name'])
+        shared = sorted((n for n, where in on.items() if len(where) > 1), key=lambda n: (n not in self.rail, natural(self.shown(n))))
+        if not shared:
+            return []
+        left = [sh for sh in sheets if sh.power] or sheets[:1]
+        right = [sh for sh in sheets if sh not in left] or [left.pop()]
+        track = {}
+        width = lambda sh, nets: even(int(max([len(sh.d['name']) * 0.7] + [len(self.shown(n)) * 0.62 + 3 for n in nets]) + 2))
+        ov = Sheet('Overview', [60, 40])
+        pins_at = {}
+        def column(col, side, y=12):
+            w = max(width(sh, [n for n in shared if sh.d['name'] in on[n]]) for sh in col)
+            placed = []
+            for sh in col:
+                nets = [n for n in shared if sh.d['name'] in on[n]]
+                placed.append((sh, y, nets))
+                for k, n in enumerate(nets):
+                    pins_at.setdefault(n, []).append((sh.d['name'], y + 2 + 2 * k))
+                y += 2 * len(nets) + 2 + 8
+            return placed, w, y
+        lcol, lw, lh = column(left, 'right')
+        rcol, rw, rh = column(right, 'left', 13)
+        x0 = 10
+        for k, n in enumerate(shared):
+            track[n] = x0 + lw + 2 + 4 + 2 * k
+        rx = x0 + lw + 2 + 4 + 2 * len(shared) + 4
+        for sh, y, nets in lcol:
+            ov.block(sh.d['name'], x0, y, lw, right=nets)
+        for sh, y, nets in rcol:
+            ov.block(sh.d['name'], rx, y, rw, left=nets)
+        for n in shared:
+            ys = [y for _, y in pins_at[n]]
+            if min(ys) != max(ys):
+                ov.wire([track[n], min(ys)], [track[n], max(ys)])
+            for name, y in pins_at[n]:
+                ov.wire('%s.%s' % (name, n), [track[n], y])
+        ov.d['size'] = [rx + rw + 14, max(lh, rh) + 16]
+        ov.note('Ground is on every sheet and is not drawn here.', x0, max(lh, rh) + 2)
+        return [ov]
 
 def main():
     brief = json.load(open(sys.argv[1]))
