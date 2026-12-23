@@ -3341,15 +3341,24 @@ pub fn extract_symbol_definitions(
         for ast_side in ast_sides {
             let Some(pin_side) = ast_side.side().and_then(|s| PinSide::from_str(&s)) else { continue };
             let mut entries = Vec::new();
-            // Collect bare pins
-            for pin in ast_side.pins() {
-                entries.push(SideEntry::Pin { name: pin });
+            // Bare pins first, then groups (the order older consumers rely
+            // on); merged pins keep their place among the bare pins.
+            let all = ast_side.entries();
+            for (label, mut pins, group) in all.iter().cloned() {
+                match (label, group) {
+                    (_, true) => {}
+                    (Some(label), _) => entries.push(SideEntry::Merged { label, pins }),
+                    (None, _) => {
+                        if let Some(name) = pins.pop() {
+                            entries.push(SideEntry::Pin { name });
+                        }
+                    }
+                }
             }
-            // Collect groups
-            for group in ast_side.groups() {
-                let label = group.label().unwrap_or_default();
-                let pins = group.pins();
-                entries.push(SideEntry::Group { label, pins });
+            for (label, pins, group) in all {
+                if group {
+                    entries.push(SideEntry::Group { label: label.unwrap_or_default(), pins });
+                }
             }
             sides.push(SymbolSide { side: pin_side, entries });
         }

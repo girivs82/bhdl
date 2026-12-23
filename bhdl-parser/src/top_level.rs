@@ -4283,8 +4283,32 @@ impl<'t> Parser<'t> {
                 Some(SyntaxKind::R_BRACE) | None => break,
                 Some(SyntaxKind::GROUP_KW) => self.parse_symbol_group(),
                 Some(SyntaxKind::IDENT) | Some(SyntaxKind::NUMBER) => {
-                    // Bare pin name (identifier or number)
+                    // Bare pin name (identifier or number), or a drawn
+                    // name for one or several pins:
+                    // `D13 = PB5`, `VDD = [VDD_1, VDD_2]`.
                     self.bump();
+                    if self.peek() == Some(SyntaxKind::EQ) {
+                        self.bump();
+                        match self.peek() {
+                            Some(SyntaxKind::IDENT) | Some(SyntaxKind::NUMBER) => self.bump(),
+                            Some(SyntaxKind::L_BRACKET) => {
+                                self.bump();
+                                loop {
+                                    match self.peek() {
+                                        Some(SyntaxKind::IDENT) | Some(SyntaxKind::NUMBER) => {
+                                            self.bump();
+                                            if self.peek() == Some(SyntaxKind::COMMA) {
+                                                self.bump();
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                self.expect(SyntaxKind::R_BRACKET);
+                            }
+                            _ => self.error("Expected a pin name or '[pin, ...]' after '=' in symbol side".to_string()),
+                        }
+                    }
                     // Optional trailing comma
                     if self.peek() == Some(SyntaxKind::COMMA) {
                         self.bump();

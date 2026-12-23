@@ -321,6 +321,7 @@ fn block_as_part(block: &super::layout::BlockPlace, layout: &DrawnLayout, view: 
         w: block.w,
         map: BTreeMap::new(),
         unit: None,
+        unused: None,
         label: None,
     }
 }

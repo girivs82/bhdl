@@ -307,8 +307,11 @@ fn build_shape(
 
 /// A `symbol` block's sides as a layout's side lists: pins the instance
 /// does not have are dropped, a labelled group is set off by a gap.
-fn sides_from_def(def_sides: &[DefSide], inst: &InstView) -> SidePins {
+fn sides_from_def(def_sides: &[DefSide], inst: &InstView, hide_unused: bool) -> SidePins {
     let mut out = SidePins::default();
+    // A pin is drawn if the part has it and, when unused pins are hidden,
+    // the netlist connects it.
+    let shown = |name: &String| inst.pins.get(name).map(|p| !hide_unused || p.net.is_some()).unwrap_or(false);
     for side in def_sides {
         let list = match side.side {
             bhdl_common::symbol::PinSide::Left => &mut out.left,
@@ -323,10 +326,19 @@ fn sides_from_def(def_sides: &[DefSide], inst: &InstView) -> SidePins {
         };
         for entry in &side.entries {
             match entry {
-                SideEntry::Pin { name } if inst.pins.contains_key(name) => list.push(name.clone()),
+                SideEntry::Pin { name } if shown(name) => list.push(name.clone()),
+                // A run of hidden pins leaves one gap, so the pins around it
+                // do not read as neighbours.
+                SideEntry::Pin { name } if hide_unused && inst.pins.contains_key(name) => gap(list),
                 SideEntry::Pin { .. } => {}
+                SideEntry::Merged { label, pins } => {
+                    let present: Vec<&str> = pins.iter().filter(|p| shown(p)).map(|p| p.as_str()).collect();
+                    if !present.is_empty() {
+                        list.push(format!("{label}={}", present.join(",")));
+                    }
+                }
                 SideEntry::Group { pins, .. } => {
-                    let present: Vec<&String> = pins.iter().filter(|p| inst.pins.contains_key(*p)).collect();
+                    let present: Vec<&String> = pins.iter().filter(|p| shown(p)).collect();
                     if present.is_empty() {
                         continue;
                     }
@@ -394,9 +406,21 @@ fn build_box(inst: &InstView, place: &PartPlace, declared: Option<SidePins>, com
     let widest = |v: &Vec<Option<(String, Vec<String>)>>| v.iter().flatten().map(|(lab, _)| text_units(lab)).fold(0.0, f64::max);
     let rows = l.len().max(r.len()) as i32;
     let cols = t.len().max(b.len()) as i32;
-    let h = (rows * PITCH + 2).max(4);
+    // A library box with several pins along an edge keeps a row free for
+    // their names, clear of the side pins' names.
+    let edge_row = |v: &Vec<Option<(String, Vec<String>)>>| if place.pins.is_none() && rows > 0 && v.iter().flatten().count() > 1 { 2 } else { 0 };
+    let (pad_top, pad_bottom) = (edge_row(&t), edge_row(&b));
+    let h = (rows * PITCH + 2 + pad_top + pad_bottom).max(4);
     let fit = (widest(&l) + widest(&r) + 3.0).ceil() as i32;
-    let mut w = place.w.unwrap_or(fit).max(cols * PITCH + 2).max(6);
+    // Pins along the top and bottom sit a label's width apart when the
+    // sides come from the library; a layout spaces its own with `""`.
+    let col_pitch = if place.pins.is_some() {
+        PITCH
+    } else {
+        let need = (widest(&t).max(widest(&b)) + 1.0).ceil() as i32;
+        (need + need % 2).max(PITCH)
+    };
+    let mut w = place.w.unwrap_or(fit).max((cols - 1).max(0) * col_pitch + 4).max(cols * PITCH + 2).max(6);
     if w % 2 != 0 {
         w += 1;
     }
@@ -410,21 +434,21 @@ fn build_box(inst: &InstView, place: &PartPlace, declared: Option<SidePins>, com
         }
     };
     for (i, e) in l.iter().enumerate() {
-        let y = 2 + PITCH * i as i32;
+        let y = 2 + pad_top + PITCH * i as i32;
         add(e, [-PITCH, y], [0.0, y as f64], Side::Left);
     }
     for (i, e) in r.iter().enumerate() {
-        let y = 2 + PITCH * i as i32;
+        let y = 2 + pad_top + PITCH * i as i32;
         add(e, [w + PITCH, y], [wf, y as f64], Side::Right);
     }
     // Top and bottom pins are centred on the body.
-    let centre = |count: usize| (w - PITCH * (count as i32 - 1)).max(0) / 2;
+    let centre = |count: usize| (w - col_pitch * (count as i32 - 1)).max(0) / 2;
     for (i, e) in t.iter().enumerate() {
-        let x = centre(t.len()) + PITCH * i as i32;
+        let x = centre(t.len()) + col_pitch * i as i32;
         add(e, [x, -PITCH], [x as f64, 0.0], Side::Top);
     }
     for (i, e) in b.iter().enumerate() {
-        let x = centre(b.len()) + PITCH * i as i32;
+        let x = centre(b.len()) + col_pitch * i as i32;
         add(e, [x, h + PITCH], [x as f64, hf], Side::Bottom);
     }
     let terminals = pins.len();
@@ -508,24 +532,25 @@ pub fn build(inst: &InstView, place: &PartPlace, at: [i32; 2], lib: &SymbolLibra
         map.extend(place.map.clone());
         Ok(Pick::Shape(shape, map, false))
     };
+    let hide = place.unused.as_deref() == Some("hide");
     let pick = if let Some(name) = place.symbol.as_deref() {
         if name == "box" {
-            Pick::Box(def.map(|d| sides_from_def(&d.sides, inst)), true)
+            Pick::Box(def.map(|d| sides_from_def(&d.sides, inst, hide)), true)
         } else {
             Pick::Shape(shape_named(name)?, place.map.clone(), true)
         }
     } else if let Some(u) = unit {
         match select_body(&u.bodies, &attr) {
             Some(body) => from_body(body)?,
-            None => Pick::Box(Some(sides_from_def(&u.sides, inst)), false),
+            None => Pick::Box(Some(sides_from_def(&u.sides, inst, hide)), false),
         }
     } else if let Some(d) = def.filter(|d| !d.bodies.is_empty() || !d.sides.is_empty()) {
         match select_body(&d.bodies, &attr) {
             Some(body) => match from_body(body)? {
-                Pick::Box(_, complete) => Pick::Box(Some(sides_from_def(&d.sides, inst)), complete),
+                Pick::Box(_, complete) => Pick::Box(Some(sides_from_def(&d.sides, inst, hide)), complete),
                 shape => shape,
             },
-            None => Pick::Box(Some(sides_from_def(&d.sides, inst)), true),
+            None => Pick::Box(Some(sides_from_def(&d.sides, inst, hide)), true),
         }
     } else {
         match class_shape(inst) {

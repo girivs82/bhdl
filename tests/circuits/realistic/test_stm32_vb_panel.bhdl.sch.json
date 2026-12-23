@@ -20,7 +20,7 @@
         {"title": "RESET · BOOT · CLOCK", "rect": [8, 58, 182, 90]}
       ],
       "parts": [
-        {"inst": "mcu", "at": [140, 24], "unit": "PWR", "symbol": "box", "w": 18, "pins": {"left": ["VDD=VDD_1,VDD_2,VDD_3,VDD_4,VDD_5", "", "VDDA", "", "VREF+=VREF_P", "", "VBAT", ""], "bottom": ["VSS=VSS_1,VSS_2,VSS_3,VSS_4,VSS_5", "", "", "VSSA", "", "", "VREF-=VREF_N"]}, "label": "above"},
+        {"inst": "mcu", "at": [140, 24], "unit": "PWR", "w": 18, "label": "above"},
         {"inst": "mcu", "at": [140, 64], "unit": "SYS", "label": "above"},
         {"inst": "mcu_R_nrst", "at": [120, 62], "rot": 90},
         {"inst": "mcu_C_nrst", "at": [108, 72], "rot": 90}
@@ -40,9 +40,9 @@
       ],
       "wires": [
         [[16, 26], [24, 26], [33, 26], [42, 26], [51, 26], [60, 26], [69, 26], [78, 26], [87, 26], [96, 26], [105, 26], [114, 26], [132, 26], "mcu.VDD_1"],
-        [[132, 26], [132, 30], "mcu.VDDA"],
-        [[132, 30], [132, 34], "mcu.VREF_P"],
-        [[132, 34], [132, 38], "mcu.VBAT"],
+        [[132, 26], "^mcu.VDDA"],
+        [[132, 26], "^mcu.VREF_P"],
+        [[132, 26], "^mcu.VBAT"],
         ["mcu.NRST", [120, 66], [108, 66], [98, 66]],
         ["mcu_R_nrst.2", [120, 66]],
         [[108, 66], "mcu_C_nrst.1"]
@@ -63,9 +63,8 @@
       "boxes": [
         {"title": "PORT A · WAKE BUTTON · SWD", "rect": [8, 12, 80, 58]},
         {"title": "PORT C · RTC LED", "rect": [8, 62, 80, 112]},
-        {"title": "PORT D · USART3 HEADER", "rect": [84, 12, 176, 58]},
-        {"title": "PORT E · STATUS BAR", "rect": [84, 62, 206, 112]},
-        {"title": "PORT B", "rect": [180, 12, 206, 58]}
+        {"title": "PORT D · USART3 HEADER", "rect": [84, 12, 206, 58]},
+        {"title": "PORT E · STATUS BAR", "rect": [84, 62, 206, 112]}
       ],
       "parts": [
         {"inst": "mcu", "at": [18, 20], "unit": "PA", "label": "above"},
@@ -74,16 +73,15 @@
         {"inst": "J_SWD", "at": [64, 44], "symbol": "box", "w": 6, "pins": {"left": ["1", "2", "3", "4"]}, "label": "above"},
         {"inst": "pullcfg_mcu_pa13", "at": [38, 44], "rot": 270},
         {"inst": "pullcfg_mcu_pa14", "at": [48, 54], "rot": 90},
-        {"inst": "mcu", "at": [18, 72], "unit": "PC", "label": "above"},
+        {"inst": "mcu", "at": [18, 98], "unit": "PC", "unused": "hide", "label": "above"},
         {"inst": "d_rtc", "at": [50, 100], "rot": 180},
         {"inst": "r_rtc", "at": [62, 100], "rot": 180},
         {"inst": "pullcfg_mcu_pc13", "at": [38, 94], "rot": 270},
-        {"inst": "mcu", "at": [92, 20], "unit": "PD", "label": "above"},
+        {"inst": "mcu", "at": [92, 36], "unit": "PD", "unused": "hide", "label": "above"},
         {"inst": "J_COM", "at": [150, 34], "symbol": "box", "w": 6, "pins": {"left": ["1", "2", "3", "4"]}, "label": "above"},
         {"inst": "pullcfg_mcu_pd8", "at": [112, 34], "rot": 270},
         {"inst": "pullcfg_mcu_pd9", "at": [124, 44], "rot": 90},
-        {"inst": "mcu", "at": [92, 72], "unit": "PE", "label": "above"},
-        {"inst": "mcu", "at": [188, 20], "unit": "PB", "label": "above"}
+        {"inst": "mcu", "at": [92, 88], "unit": "PE", "unused": "hide", "label": "above"}
       ],
       "uses": [
         {"template": "led_col", "at": [114, 88], "args": {"d": "d_e8", "r": "r_e8", "pu": "pullcfg_mcu_pe8"}},

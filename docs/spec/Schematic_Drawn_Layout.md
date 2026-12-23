@@ -133,6 +133,14 @@ and `test_stm32_vb_panel.bhdl.sch.json`).
 
 **Unconnected pins.** A drawn pin that the netlist leaves unconnected is
 marked with a small × at its end. Nothing in the layout asks for it.
+`"unused": "hide"` on a placement leaves those pins out of a library box
+instead (one gap marks each run of hidden pins), which keeps a port unit
+that uses four of sixteen pins small.
+
+**Library boxes.** In a `symbol` block a side may rename a pin
+(`D13 = PB5`) or draw several as one (`VDD = [VDD_1, VDD_2, VDD_3]`; they
+must share a net). Pins along the top and bottom of a library box are
+spaced by the width of their names.
 
 **Overview sheet.** A sheet may hold `blocks`: other sheets drawn as
 boxes. This is how the top-level block diagram is made, normally as the

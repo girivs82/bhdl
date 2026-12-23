@@ -187,3 +187,28 @@ fn an_imported_kicad_symbol_draws_and_verifies() {
     assert!(ok, "{log}");
     assert!(log.contains("connectivity VERIFIED against netlist"), "{log}");
 }
+
+#[test]
+fn a_100_pin_part_draws_as_library_units() {
+    // The STM32F103Vx symbol declares named units; its supply unit merges
+    // the five VDD pins into one drawn pin, the port units hide what the
+    // board leaves unused, and unconnected drawn pins are marked.
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join("bhdl_drawn_units");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let board = dir.join("test_stm32_vb_panel.bhdl");
+    for ext in ["bhdl", "bhdl.sch.json"] {
+        let name = format!("test_stm32_vb_panel.{ext}");
+        std::fs::copy(root.join("tests/circuits/realistic").join(&name), dir.join(&name)).unwrap();
+    }
+    let (ok, log) = run(&dir, &board);
+    assert!(ok, "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist"), "{log}");
+    assert!(log.contains("0 readability warnings"), "{log}");
+    let supply = std::fs::read_to_string(dir.join("uno_1.svg")).unwrap();
+    assert!(supply.contains("U1-PWR") && supply.contains(">VDD<") && !supply.contains("VDD_1"), "merged supply pin");
+    let ports = std::fs::read_to_string(dir.join("uno_2.svg")).unwrap();
+    assert!(ports.contains(">PA1<") && ports.contains("class=\"nc\""), "port A shows its unused pins, marked");
+    assert!(ports.contains(">PE8<") && !ports.contains(">PE0<"), "port E hides its unused pins");
+}
