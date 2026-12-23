@@ -214,6 +214,7 @@ fn a_100_pin_part_draws_as_library_units() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "the megaboard only analyses in release builds")]
 fn a_wire_through_a_label_and_a_covered_group_are_warned_about() {
     // The megaboard's core-rail sheet: push the feedback wire back under
     // the low-side FET's label, and shrink the sheet so the title block
