@@ -13,6 +13,8 @@
 //
 // Grammar discipline: parser-compatible v2.0 subset.
 
+import { opamp } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity LMV358(part_no: string = "LMV358IDGKR") {
     // ─── Op-amp A ───────────────────────────────────────────
     pin OUT_A:  signal inout;  // output A                       (pin 1)
@@ -55,4 +57,10 @@ entity LMV358(part_no: string = "LMV358IDGKR") {
             node V_PLUS draws = self.i_supply;
         }
     }
+}
+
+// Schematic symbol: two amplifier units. Unit A carries the supply pins.
+symbol LMV358 {
+    part "A" { body opamp { INP = IN_A_P, INN = IN_A_N, OUT = OUT_A, VP = V_PLUS, VN = V_MINUS } }
+    part "B" { body opamp { INP = IN_B_P, INN = IN_B_N, OUT = OUT_B } }
 }

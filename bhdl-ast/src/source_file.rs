@@ -1,6 +1,6 @@
 use crate::{SyntaxKind, BhdlLanguage, SyntaxNode};
 use rowan::ast::AstNode;
-use crate::items::{Board, Entity, ComponentDef, InterfaceDef, TypedefDef, ImportStmt, SymbolDef, LayoutDef, PartFamilyDef};
+use crate::items::{Board, Entity, ComponentDef, InterfaceDef, TypedefDef, ImportStmt, SymbolDef, ShapeDef, LayoutDef, PartFamilyDef};
 use crate::testbench::TestbenchDef;
 
 // Add definitions for top-level items later
@@ -59,6 +59,11 @@ impl SourceFile {
     /// Returns an iterator over symbol definitions in the file.
     pub fn symbols(&self) -> impl Iterator<Item = SymbolDef> {
         self.0.children().filter_map(SymbolDef::cast)
+    }
+
+    /// Returns an iterator over shape definitions in the file.
+    pub fn shapes(&self) -> impl Iterator<Item = ShapeDef> {
+        self.0.children().filter_map(ShapeDef::cast)
     }
 
     /// Returns an iterator over layout definitions in the file.

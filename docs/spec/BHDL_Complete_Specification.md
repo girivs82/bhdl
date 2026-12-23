@@ -657,9 +657,9 @@ only reference its own pins — it cannot know board rail names.
 
 ## 9. Symbols, Layout, Interfaces, Aliases
 
-### 9.1 `symbol` and `layout`
+### 9.1 `symbol`, `shape` and `layout`
 
-An entity may ship its schematic symbol layout and its footprint:
+An entity may ship its schematic symbol and its footprint:
 
 ```bhdl
 symbol TPS54302 {
@@ -676,6 +676,70 @@ layout TPS54302 {
 ```
 
 The symbol's edge groups drive pin placement in the schematic renderer (§14).
+
+**Shapes.** A discrete part is not a box. Its drawing is a `shape`: the ink
+and the pin anchors, written once and shared by every part that uses it.
+
+```bhdl
+shape nmos {
+    pin G at (-4, 0) lead (-2.1, 0);
+    pin D at (0, -4) lead (0, -1.2) -> (-1.5, -1.2);
+    pin S at (0, 4)  lead (0, 1.2) -> (-1.5, 1.2);
+    circle (-0.8, 0) r 2.3 fill;
+    line (-2.1, -1.4) -> (-2.1, 1.4);
+    line (-1.5, -1.8) -> (-1.5, 1.8);
+    line (-0.85, 0.85) -> (-1.5, 1.2) -> (-0.85, 1.55);
+}
+```
+
+Coordinates are grid units (1 unit = 50 mil), x to the right, y down; the
+origin is the point a drawing places the part at. Numbers are plain (no
+units).
+
+| Statement | Meaning |
+|---|---|
+| `pin <name> at (x, y) [lead (x, y) -> …] [optional];` | A pin anchor, on the grid (whole units). `lead` is the pin's own stroke from the anchor into the body. An `optional` pin may be left unbound, and then neither it nor its lead is drawn. |
+| `line (a) -> (b) -> …;` | Open stroke. |
+| `polygon (a) -> (b) -> … [fill];` | Closed outline. |
+| `rect (corner) (corner) [fill];` | Rectangle. |
+| `circle (centre) r <radius> [fill];` | Circle. |
+| `arc (centre) r <radius> from <deg> to <deg>;` | Circular arc; 0° is +x, 90° is down. |
+| `text (x, y) "…";` | Fixed text, centred. Text containing `{refdes}` or `{value}` instead says where the part's reference and value go (left-aligned). |
+| `bounds (corner) (corner);` | The box that labels keep clear of. Default: the extent of the strokes. |
+
+`shape` is a contextual keyword: only `shape <name> {` at the top level
+opens a definition, so `shape` stays usable as a parameter or attribute
+name. The standard shapes live in `bhdl-stdlib/symbols/discrete.bhdl`; a
+file that defines a shape of the same name later in the import order
+replaces it, so a board can restyle a part in its own source.
+
+**Bodies.** `body <shape>;` in a symbol picks the shape. Shape pins bind to
+entity pins of the same name; a map binds the rest. A `when` clause picks a
+body by an attribute of the instance (the last matching conditional body
+wins, else the unconditional one). `body rectangle;` is the plain IC box.
+
+```bhdl
+symbol Res      { body resistor; }
+symbol Varistor { body varistor { 1 = A, 2 = B } }
+symbol MOSFET {
+    body nmos;
+    body pmos when transistor_type == "pmos";
+}
+```
+
+**Units.** A multi-unit part declares each unit as a `part`, with its own
+body or pin sides. A drawing places the units separately (`U6A`, `U6B`).
+
+```bhdl
+symbol LMV358 {
+    part "A" { body opamp { INP = IN_A_P, INN = IN_A_N, OUT = OUT_A, VP = V_PLUS, VN = V_MINUS } }
+    part "B" { body opamp { INP = IN_B_P, INN = IN_B_N, OUT = OUT_B } }
+}
+```
+
+Shapes and bodies are read by the authored-schematic renderer
+(`docs/spec/Schematic_Drawn_Layout.md`). The V4 renderer reads only the
+edge groups.
 
 ### 9.2 `interface` — peripheral protocol bundles
 
@@ -1052,8 +1116,8 @@ This section is a condensed, authoritative summary; the parser
 ### 17.1 Top-level items
 
 `import`, `entity`, `board`, `alias`, `typedef` (empty body), `type`, `const`,
-`enum`, `interface`, `trait`, `impl`, `part_family`, `symbol`, `layout`,
-`safety_goal`, `safety_assumption`, `safety` (the `safety <Name> [of E] as ns
+`enum`, `interface`, `trait`, `impl`, `part_family`, `symbol`, `shape`,
+`layout`, `safety_goal`, `safety_assumption`, `safety` (the `safety <Name> [of E] as ns
 { }` model block), `fault_inject`, `testbench`.
 
 ```
@@ -1079,7 +1143,9 @@ generate for if else when where with require optional virtual extends as
 satisfies via expansion internal design variant dnp socket placement
 power_domain aliases body near each distributed`. Booleans: `true false`.
 Contextual (matched by text, not reserved): `from to supply simulation stress
-model check inputs outputs rune requirements hsi resolve decouple`.
+model check inputs outputs rune requirements hsi resolve decouple shape`,
+and inside a `shape` body `at lead line polygon rect circle arc text bounds
+r fill`.
 
 Note that `body` (symbol bodies, Rune `design` bodies), `near`, `each`, and
 `distributed` (decoupling placement) are **true lexer keywords**

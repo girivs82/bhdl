@@ -337,8 +337,12 @@ pub fn extract_schematic_data(
                 .or_else(|| {
                     // Check if any symbol definition's entity_name is a prefix of this module name
                     // (handles monomorphized types like TPS54331<3.3V> which become TPS54331_3V3)
+                    // Only blocks that lay pins out on sides: a
+                    // shape-only block (`symbol Res { body resistor; }`)
+                    // says nothing about an IC whose name merely starts
+                    // with the same letters.
                     a.symbol_definitions.values().find(|sd| {
-                        module_def.name.starts_with(&sd.entity_name)
+                        !sd.sides.is_empty() && module_def.name.starts_with(&sd.entity_name)
                     })
                 });
             sym_def.map(|sd| {

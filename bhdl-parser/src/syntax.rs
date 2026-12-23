@@ -428,7 +428,11 @@ pub enum SyntaxKind {
     SYMBOL_BODY_HINT,      // body rectangle;
     SYMBOL_SIDE,           // left { pin1, pin2 } or right { group ... }
     SYMBOL_GROUP,          // group "label" { pin1, pin2 }
-    SYMBOL_PART,           // part "label" { side ... } (Phase 2 stub)
+    SYMBOL_PART,           // part "label" { body ...; side ... } (one unit of a multi-unit part)
+    SHAPE_DEF,             // shape resistor { pin ...; rect ...; }
+    SHAPE_PIN,             // pin 1 at (-3, 0) lead (-1.6, 0) optional;
+    SHAPE_PRIM,            // line | polygon | rect | circle | arc | text ... ;
+    SHAPE_BOUNDS,          // bounds (x0, y0) (x1, y1);
     LAYOUT_DEF,            // layout EntityName { ... }
     LAYOUT_PACKAGE,        // package HTSSOP-16;
     LAYOUT_STACKUP,        // layer_stackup 4;

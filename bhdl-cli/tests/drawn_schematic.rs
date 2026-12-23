@@ -13,12 +13,18 @@ fn workspace_root() -> PathBuf {
 /// Copy the board next to a layout in a temp dir so the run never touches
 /// the tracked `.refdes` sidecar.
 fn stage(name: &str, layout: &str) -> (PathBuf, PathBuf) {
+    stage_with(name, layout, "")
+}
+
+/// As [`stage`], with BHDL appended to the board's source.
+fn stage_with(name: &str, layout: &str, extra_source: &str) -> (PathBuf, PathBuf) {
     let root = workspace_root();
     let dir = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let board = dir.join("arduino_uno_r3.bhdl");
-    std::fs::copy(root.join("tests/circuits/realistic/arduino_uno_r3.bhdl"), &board).unwrap();
+    let source = std::fs::read_to_string(root.join("tests/circuits/realistic/arduino_uno_r3.bhdl")).unwrap();
+    std::fs::write(&board, source + extra_source).unwrap();
     std::fs::write(dir.join("arduino_uno_r3.bhdl.sch.json"), layout).unwrap();
     (dir, board)
 }
@@ -87,4 +93,48 @@ fn misspelt_layout_key_is_rejected() {
     let (ok, log) = run(&dir, &board);
     assert!(!ok);
     assert!(log.contains("unknown field"), "{log}");
+}
+
+#[test]
+fn symbols_are_drawn_from_bhdl_shapes() {
+    // The checked-in layout names no symbol for its discretes or its
+    // op-amp: they come from `symbol`/`shape` blocks in bhdl-stdlib.
+    let text = layout();
+    assert!(!text.contains("\"opamp\""), "the layout must not name the op-amp symbol itself");
+    // A board can restyle a part in its own source. Here every resistor
+    // becomes a circle between the same two pin anchors, so the drawing
+    // still verifies and the circles show up in the ink.
+    let restyle = r#"
+shape resistor {
+    pin 1 at (-3, 0) lead (-1, 0);
+    pin 2 at (3, 0) lead (1, 0);
+    circle (0, 0) r 1 fill;
+}
+"#;
+    let (dir, board) = stage("bhdl_drawn_plain", &text);
+    let (ok, log) = run(&dir, &board);
+    assert!(ok, "{log}");
+    let plain = std::fs::read_to_string(dir.join("uno_1.svg")).unwrap();
+    let (dir, board) = stage_with("bhdl_drawn_restyled", &text, restyle);
+    let (ok, log) = run(&dir, &board);
+    assert!(ok, "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist"), "{log}");
+    let restyled = std::fs::read_to_string(dir.join("uno_1.svg")).unwrap();
+    let circles = |svg: &str| svg.matches("<circle").count();
+    assert!(
+        circles(&restyled) > circles(&plain),
+        "a board-level shape must replace the library one ({} vs {} circles)",
+        circles(&restyled),
+        circles(&plain)
+    );
+}
+
+#[test]
+fn a_unit_the_part_does_not_have_is_rejected() {
+    let bad = layout().replace(r#""unit": "B""#, r#""unit": "C""#);
+    assert_ne!(bad, layout(), "fixture unit not found");
+    let (dir, board) = stage("bhdl_drawn_unit", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok, "an unknown unit must fail");
+    assert!(log.contains("has no unit \"C\""), "{log}");
 }

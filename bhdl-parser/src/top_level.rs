@@ -31,6 +31,15 @@ impl<'t> Parser<'t> {
                 SyntaxKind::SYMBOL_KW => self.parse_symbol_def(),
                 SyntaxKind::LAYOUT_KW => self.parse_layout_def(),
                 SyntaxKind::PART_FAMILY_KW => self.parse_part_family_def(),
+                // `shape` is contextual: only `shape <name> {` at the top
+                // level opens a definition, so it stays usable as a name.
+                SyntaxKind::IDENT
+                    if self.peek_text().as_deref() == Some("shape")
+                        && self.peek_n(1) == Some(SyntaxKind::IDENT)
+                        && self.peek_n(2) == Some(SyntaxKind::L_BRACE) =>
+                {
+                    self.parse_shape_def()
+                }
                 _ => {
                     // Handle unexpected tokens at the top level
                     self.error(format!("Expected a top-level item (e.g., 'board', 'entity', 'interface', 'testbench', etc.), found {:?}", kind));
@@ -4059,13 +4068,202 @@ impl<'t> Parser<'t> {
         self.builder.finish_node();
     }
 
-    /// Parse body hint: `body rectangle;`
+    /// Parse a body statement:
+    /// ```bhdl
+    /// body rectangle;
+    /// body opamp { INP = IN_A_P, INN = IN_A_N, OUT = OUT_A }
+    /// body pmos when channel == "pmos";
+    /// ```
+    /// The name is a `shape`; the braces bind shape pins to entity pins
+    /// where the names differ; `when` restricts the body to instances
+    /// whose attribute has that value.
     fn parse_symbol_body_hint(&mut self) {
         self.builder.start_node(SyntaxKind::SYMBOL_BODY_HINT.into());
         self.expect(SyntaxKind::BODY_KW);
-        self.expect(SyntaxKind::IDENT); // "rectangle", "triangle", etc.
+        self.expect(SyntaxKind::IDENT); // shape name
+        let mut braced = false;
+        if self.peek() == Some(SyntaxKind::L_BRACE) {
+            braced = true;
+            self.bump();
+            loop {
+                match self.peek() {
+                    Some(SyntaxKind::R_BRACE) | None => break,
+                    Some(SyntaxKind::IDENT) | Some(SyntaxKind::NUMBER) => {
+                        self.bump(); // shape pin
+                        self.expect(SyntaxKind::EQ);
+                        match self.peek() {
+                            Some(SyntaxKind::IDENT) | Some(SyntaxKind::NUMBER) => self.bump(),
+                            _ => self.error("Expected an entity pin name after '=' in body pin map".to_string()),
+                        }
+                        if self.peek() == Some(SyntaxKind::COMMA) {
+                            self.bump();
+                        }
+                    }
+                    _ => {
+                        self.error("Expected '<shape pin> = <entity pin>' in body pin map".to_string());
+                        self.bump_any();
+                    }
+                }
+            }
+            self.expect(SyntaxKind::R_BRACE);
+        }
+        if self.peek() == Some(SyntaxKind::WHEN_KW) {
+            self.bump();
+            self.expect(SyntaxKind::IDENT); // attribute name
+            self.expect(SyntaxKind::EQEQ);
+            self.expect(SyntaxKind::STRING);
+        }
+        // The semicolon may be left off after a closing brace.
+        if !(braced && self.peek() != Some(SyntaxKind::SEMI)) {
+            self.expect(SyntaxKind::SEMI);
+        }
+        self.builder.finish_node();
+    }
+
+    /// Parse a shape definition: the ink and pin anchors of a schematic
+    /// symbol, on the 50 mil grid (x right, y down).
+    /// ```bhdl
+    /// shape resistor {
+    ///     pin 1 at (-3, 0) lead (-1.6, 0);
+    ///     pin 2 at (3, 0) lead (1.6, 0);
+    ///     rect (-1.6, -0.6) (1.6, 0.6) fill;
+    /// }
+    /// ```
+    pub(crate) fn parse_shape_def(&mut self) {
+        self.builder.start_node(SyntaxKind::SHAPE_DEF.into());
+        self.bump(); // contextual `shape`
+        self.expect(SyntaxKind::IDENT); // shape name
+        self.expect(SyntaxKind::L_BRACE);
+        loop {
+            self.skip_trivia();
+            let word = self.peek_text();
+            match (self.peek(), word.as_deref()) {
+                (Some(SyntaxKind::R_BRACE), _) | (None, _) => break,
+                (Some(SyntaxKind::PIN_KW), _) => self.parse_shape_pin(),
+                (Some(SyntaxKind::IDENT), Some("bounds")) => {
+                    self.builder.start_node(SyntaxKind::SHAPE_BOUNDS.into());
+                    self.bump();
+                    self.parse_shape_point();
+                    self.parse_shape_point();
+                    self.expect(SyntaxKind::SEMI);
+                    self.builder.finish_node();
+                }
+                (Some(SyntaxKind::IDENT), Some("line" | "polygon" | "rect" | "circle" | "arc" | "text")) => {
+                    self.parse_shape_prim()
+                }
+                _ => {
+                    self.error(
+                        "Expected 'pin', 'line', 'polygon', 'rect', 'circle', 'arc', 'text' or 'bounds' in shape definition"
+                            .to_string(),
+                    );
+                    self.bump_any();
+                }
+            }
+        }
+        self.expect(SyntaxKind::R_BRACE);
+        self.builder.finish_node();
+    }
+
+    /// `pin <name> at (x, y) [lead (x, y) -> (x, y) ...] [optional];`
+    fn parse_shape_pin(&mut self) {
+        self.builder.start_node(SyntaxKind::SHAPE_PIN.into());
+        self.expect(SyntaxKind::PIN_KW);
+        match self.peek() {
+            Some(SyntaxKind::IDENT) | Some(SyntaxKind::NUMBER) => self.bump(),
+            _ => self.error("Expected a pin name in shape pin".to_string()),
+        }
+        if !self.eat_word("at") {
+            self.error("Expected 'at (x, y)' after the shape pin name".to_string());
+        }
+        self.parse_shape_point();
+        if self.eat_word("lead") {
+            self.parse_shape_path();
+        }
+        if self.peek() == Some(SyntaxKind::OPTIONAL_KW) {
+            self.bump();
+        }
         self.expect(SyntaxKind::SEMI);
         self.builder.finish_node();
+    }
+
+    /// One stroke: `line`/`polygon` paths, `rect`, `circle`, `arc`, `text`.
+    fn parse_shape_prim(&mut self) {
+        self.builder.start_node(SyntaxKind::SHAPE_PRIM.into());
+        let word = self.peek_text().unwrap_or_default();
+        self.bump();
+        match word.as_str() {
+            "line" | "polygon" => self.parse_shape_path(),
+            "rect" => {
+                self.parse_shape_point();
+                self.parse_shape_point();
+            }
+            "circle" | "arc" => {
+                self.parse_shape_point();
+                if !self.eat_word("r") {
+                    self.error(format!("Expected 'r <radius>' in shape {word}"));
+                }
+                self.parse_shape_number();
+                if word == "arc" {
+                    if !self.eat_word("from") {
+                        self.error("Expected 'from <degrees>' in shape arc".to_string());
+                    }
+                    self.parse_shape_number();
+                    if !self.eat_word("to") {
+                        self.error("Expected 'to <degrees>' in shape arc".to_string());
+                    }
+                    self.parse_shape_number();
+                }
+            }
+            _ => {
+                // text
+                self.parse_shape_point();
+                self.expect(SyntaxKind::STRING);
+            }
+        }
+        if matches!(word.as_str(), "polygon" | "rect" | "circle") {
+            self.eat_word("fill");
+        }
+        self.expect(SyntaxKind::SEMI);
+        self.builder.finish_node();
+    }
+
+    /// `(x, y) -> (x, y) -> ...`
+    fn parse_shape_path(&mut self) {
+        self.parse_shape_point();
+        while self.peek() == Some(SyntaxKind::ARROW) {
+            self.bump();
+            self.parse_shape_point();
+        }
+    }
+
+    /// `(x, y)`
+    fn parse_shape_point(&mut self) {
+        self.expect(SyntaxKind::L_PAREN);
+        self.parse_shape_number();
+        self.expect(SyntaxKind::COMMA);
+        self.parse_shape_number();
+        self.expect(SyntaxKind::R_PAREN);
+    }
+
+    /// A bare number, optionally negative. No units: shapes live on the grid.
+    fn parse_shape_number(&mut self) {
+        if self.peek() == Some(SyntaxKind::MINUS) {
+            self.bump();
+        }
+        match self.peek_text() {
+            Some(t) if self.peek() == Some(SyntaxKind::NUMBER) && t.parse::<f64>().is_ok() => self.bump(),
+            _ => self.error(format!("Expected a plain number in shape geometry, found {:?}", self.peek_text())),
+        }
+    }
+
+    /// Consume an identifier token with this exact text.
+    fn eat_word(&mut self, word: &str) -> bool {
+        if self.peek() == Some(SyntaxKind::IDENT) && self.peek_text().as_deref() == Some(word) {
+            self.bump();
+            true
+        } else {
+            false
+        }
     }
 
     /// Parse a symbol side: `left { VIN, EN }` or `left { group "Power" { VDD, VDDA } }`
@@ -4133,7 +4331,8 @@ impl<'t> Parser<'t> {
         self.builder.finish_node();
     }
 
-    /// Parse a symbol part (Phase 2 stub): `part "Power" { left { ... } bottom { ... } }`
+    /// Parse one unit of a multi-unit symbol:
+    /// `part "A" { body opamp { ... } }` or `part "Power" { left { ... } bottom { ... } }`
     fn parse_symbol_part(&mut self) {
         self.builder.start_node(SyntaxKind::SYMBOL_PART.into());
         self.expect(SyntaxKind::PART_KW);
@@ -4146,12 +4345,13 @@ impl<'t> Parser<'t> {
             self.skip_trivia();
             match self.peek() {
                 Some(SyntaxKind::R_BRACE) | None => break,
+                Some(SyntaxKind::BODY_KW) => self.parse_symbol_body_hint(),
                 Some(SyntaxKind::LEFT_KW) | Some(SyntaxKind::RIGHT_KW) |
                 Some(SyntaxKind::TOP_KW) | Some(SyntaxKind::BOTTOM_KW) => {
                     self.parse_symbol_side();
                 }
                 _ => {
-                    self.error("Expected side keyword in symbol part".to_string());
+                    self.error("Expected 'body' or a side keyword in symbol part".to_string());
                     self.bump_any();
                 }
             }

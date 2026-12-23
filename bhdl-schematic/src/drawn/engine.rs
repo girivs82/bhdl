@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::brief::NetView;
 use super::layout::{DrawnLayout, PartPlace, Pt};
-use super::symbols::{self, Side, Symbol};
+use super::symbols::{self, Side, Symbol, SymbolLibrary};
 
 pub type P = (i32, i32);
 /// Pixels per grid unit.
@@ -236,7 +236,7 @@ fn substitute(s: &str, args: &std::collections::BTreeMap<String, String>) -> Str
 
 /// Resolve and verify. Never fails: every problem lands in the report, and
 /// whatever could be resolved is still returned so it can be drawn and looked at.
-pub fn resolve(layout: &DrawnLayout, view: &NetView) -> Resolved {
+pub fn resolve(layout: &DrawnLayout, view: &NetView, lib: &SymbolLibrary) -> Resolved {
     let mut report = Report::default();
     let mut sheets: Vec<RSheet> = Vec::new();
     // (instance, physical pin) → (sheet, point)
@@ -293,7 +293,7 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView) -> Resolved {
                     report.errors.push(format!("sheet \"{}\": part \"{}\" is not in the netlist", ls.name, place.inst));
                     continue;
                 };
-                let sym = match symbols::build(inst, &place, at) {
+                let sym = match symbols::build(inst, &place, at, lib) {
                     Ok(s) => s,
                     Err(e) => {
                         report.errors.push(format!("sheet \"{}\": {} ({}): {e}", ls.name, place.inst, inst.refdes));
@@ -699,7 +699,7 @@ fn part_texts(
     let b = [sym.body[0] * G, sym.body[1] * G, sym.body[2] * G, sym.body[3] * G];
     let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
     let refdes = format!("{}{}", inst.refdes, place.unit.as_deref().unwrap_or(""));
-    let value = if sym.is_box || sym.kind == "opamp" || sym.kind.ends_with("mos") {
+    let value = if sym.is_box || sym.terminals >= 3 {
         // An IC is named by its part; a value ("5V") only qualifies it.
         let part = inst.hints.get("part_no").cloned().unwrap_or_else(|| inst.entity.clone());
         if inst.value.is_empty() { part } else { format!("{part} {}", inst.value) }
@@ -746,19 +746,20 @@ fn part_texts(
         put(b[0] + refdes.chars().count() as f64 * 10.5 * glyph_em("ref") + 7.0, y, &value, Anchor::Start, "val");
         return;
     }
-    if sym.kind == "opamp" {
-        put(b[0] + 52.0, b[1] + 12.0, &refdes, Anchor::Start, "ref");
-        put(b[0] + 52.0, b[3] - 5.0, &value, Anchor::Start, "val");
+    if !sym.labels.is_empty() {
+        // The shape says where its labels go.
+        for (at, template) in &sym.labels {
+            let class = if template.contains("{refdes}") { "ref" } else { "val" };
+            let text = template.replace("{refdes}", &refdes).replace("{value}", &value);
+            put(at[0] * G, at[1] * G, &text, Anchor::Start, class);
+        }
         return;
     }
-    // Discrete: lay text beside the axis the pins do not use.
-    let (p0, p1) = (sym.pins[0].at, sym.pins[1].at);
-    let horizontal = if sym.kind.ends_with("mos") { sym.pins[1].at[1] == sym.pins[2].at[1] } else { p0[1] == p1[1] };
-    let _ = p1;
+    // Discrete: lay text on a side of the body that no pin leaves from.
+    let side_used = |test: &dyn Fn(f64, f64) -> bool| sym.pins.iter().any(|p| test(p.at[0] as f64 * G, p.at[1] as f64 * G));
+    let (pins_above, pins_below) = (side_used(&|_, y| y < b[1]), side_used(&|_, y| y > b[3]));
+    let horizontal = !(pins_above && pins_below);
     if horizontal {
-        // A FET lying flat has its gate above or below: text goes opposite.
-        let gate_above = sym.kind.ends_with("mos") && (p0[1] as f64 * G) < cy;
-        let gate_below = sym.kind.ends_with("mos") && (p0[1] as f64 * G) > cy;
         match mode {
             Some("below") => {
                 put(cx, b[3] + 13.0, &refdes, Anchor::Middle, "ref");
@@ -768,11 +769,12 @@ fn part_texts(
                 put(cx, b[1] - 17.0, &refdes, Anchor::Middle, "ref");
                 put(cx, b[1] - 5.0, &value, Anchor::Middle, "val");
             }
-            _ if gate_above => {
+            // A third leg above or below (a FET's gate): text goes opposite.
+            _ if pins_above && sym.terminals >= 3 => {
                 put(cx, b[3] + 13.0, &refdes, Anchor::Middle, "ref");
                 put(cx, b[3] + 25.0, &value, Anchor::Middle, "val");
             }
-            _ if gate_below => {
+            _ if pins_below && sym.terminals >= 3 => {
                 put(cx, b[1] - 17.0, &refdes, Anchor::Middle, "ref");
                 put(cx, b[1] - 5.0, &value, Anchor::Middle, "val");
             }

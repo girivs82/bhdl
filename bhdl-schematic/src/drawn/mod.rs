@@ -8,7 +8,9 @@
 //! file. BHDL contributes what it is good at:
 //!
 //! * the **brief** ([`brief::NetView`]): the netlist facts the author draws from;
-//! * the **symbols**: pin geometry is computed here, never typed by the author;
+//! * the **symbols**: shapes and pin sides come from the standard library
+//!   (`shape` and `symbol` blocks, in BHDL); pin geometry is never typed by
+//!   the author;
 //! * the **proof** ([`engine::resolve`]): connectivity is re-extracted from the
 //!   drawn geometry and compared with the netlist — shorts, opens, undrawn
 //!   pins and unplaced parts are errors, so a drawing can be ugly but never
@@ -28,3 +30,4 @@ pub use brief::{net_view, NetView};
 pub use engine::{resolve, Report, Resolved};
 pub use layout::DrawnLayout;
 pub use svg::render;
+pub use symbols::SymbolLibrary;

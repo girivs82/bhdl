@@ -15,6 +15,8 @@
 //
 // Datasheet sources: onsemi 2N2222A / 2N2907A / 2N3904 / 2N3906.
 
+import { npn, pnp } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity BJT(
     part_no: string     = "2N2222",
     polarity: string    = "npn",     // "npn" | "pnp"
@@ -51,3 +53,9 @@ alias BJT_2N2222 = BJT("2N2222", "npn", 40V, 600mA, 100, 625mW);
 alias BJT_2N2907 = BJT("2N2907", "pnp", 60V, 600mA, 100, 625mW);
 alias BJT_2N3904 = BJT("2N3904", "npn", 40V, 200mA, 100, 625mW);
 alias BJT_2N3906 = BJT("2N3906", "pnp", 40V, 200mA, 100, 625mW);
+
+// Schematic symbol: the polarity picks the drawing.
+symbol BJT {
+    body npn;
+    body pnp when transistor_type == "pnp";
+}

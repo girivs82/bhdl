@@ -6,6 +6,8 @@
 // are all real, and an unlisted color falls to a sensible 2.0 V default,
 // not a mistake. Constraining it would reject valid parts.
 
+import { led } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity LED(color: string) {
     pin A: signal in;
     pin K: signal in;
@@ -25,3 +27,6 @@ entity LED(color: string) {
     attribute data_source     = "class-point: Kingbright APT1608 family";
     attribute kicad_symbol = "Device:LED";
 }
+
+// Schematic symbol.
+symbol LED { body led; }

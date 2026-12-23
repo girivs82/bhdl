@@ -499,6 +499,9 @@ pub struct AnalysisResult {
     pub placement_recipes: HashMap<String, bhdl_common::PlacementRecipe>,
     /// Symbol definitions extracted from `symbol EntityName { }` blocks
     pub symbol_definitions: HashMap<String, bhdl_common::SymbolDefinition>,
+    /// Shape definitions extracted from `shape name { }` blocks: the drawn
+    /// ink and pin anchors that a symbol's `body <shape>;` names.
+    pub shape_definitions: HashMap<String, bhdl_common::symbol::ShapeDefinition>,
     /// Layout definitions extracted from `layout EntityName { }` blocks
     pub layout_definitions: HashMap<String, bhdl_common::LayoutDefinition>,
 }
@@ -537,6 +540,7 @@ impl Default for AnalysisResult {
             entity_attr_param_refs: HashMap::new(),
             placement_recipes: HashMap::new(),
             symbol_definitions: HashMap::new(),
+            shape_definitions: HashMap::new(),
             layout_definitions: HashMap::new(),
         }
     }

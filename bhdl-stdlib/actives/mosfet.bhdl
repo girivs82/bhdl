@@ -18,6 +18,8 @@
 // the polarity (per-axis signs made every downstream magnitude comparison
 // sign-aware for no analytical gain).
 
+import { nmos, pmos } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity MOSFET(
     part_no: string     = "2N7000",
     channel: string     = "nmos",    // "nmos" | "pmos"
@@ -70,3 +72,9 @@ alias MOSFET_2N7000  = MOSFET("2N7000", "nmos", 60V, 200mA, 5Ω, 3V, 400mW);
 alias MOSFET_BS250   = MOSFET("BS250", "pmos", 45V, 230mA, 14Ω, 3.5V, 700mW);
 alias MOSFET_IRF540  = MOSFET("IRF540N", "nmos", 100V, 33A, 44mΩ, 4V, 130W);
 alias MOSFET_IRF9540 = MOSFET("IRF9540N", "pmos", 100V, 19A, 200mΩ, 4V, 125W);
+
+// Schematic symbol: the channel type picks the drawing.
+symbol MOSFET {
+    body nmos;
+    body pmos when transistor_type == "pmos";
+}

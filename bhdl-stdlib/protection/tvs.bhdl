@@ -1,5 +1,7 @@
 // Simplified Protection Components - v2.0 compatible
 
+import { zener, fuse } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity TVSDiode(voltage: voltage) {
     pin A: signal in;   // Anode (ground-side terminal)
     pin K: signal out;  // Cathode (protected-line terminal)
@@ -37,3 +39,7 @@ entity Fuse(current: current, resistance: resistance = 10mΩ) {
 // Alias kept for the older call sites folded in from the retired
 // passives/fuse.bhdl.
 alias F = Fuse;
+
+// Schematic symbols.
+symbol TVSDiode { body zener; }
+symbol Fuse { body fuse; }

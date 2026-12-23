@@ -66,7 +66,7 @@ pub fn analyze_with_base_path(source_file: &SourceFile, base_path: &std::path::P
     let mut resolved_constants = ResolvedConstants::new();
 
     // Pass 1: Build scope registry with base path for imports
-    let (mut scope_registry, alias_specializations, imported_expansion_recipes, imported_symbol_definitions, imported_layout_definitions, imported_placement_recipes, imported_design_recipes, imported_stress_recipes, imported_model_recipes, imported_entity_attr_index, imported_entity_param_index, imported_entity_required_param_index, imported_entity_value_domains, imported_entity_attr_param_refs) = pass1::build_scope_registry_with_base(source_file, base_path);
+    let (mut scope_registry, alias_specializations, imported_expansion_recipes, imported_symbol_definitions, imported_layout_definitions, imported_placement_recipes, imported_design_recipes, imported_stress_recipes, imported_model_recipes, imported_entity_attr_index, imported_entity_param_index, imported_entity_required_param_index, imported_entity_value_domains, imported_entity_attr_param_refs, imported_shape_definitions) = pass1::build_scope_registry_with_base(source_file, base_path);
     // Extract legacy data structures for backward compatibility with existing passes
     let global_scope = scope_registry.extract_global_scope();
     let definition_scopes = scope_registry.extract_definition_scopes();
@@ -363,6 +363,17 @@ pub fn analyze_with_base_path(source_file: &SourceFile, base_path: &std::path::P
     let main_file_symbols = extract_symbol_definitions(source_file);
     symbol_definitions.extend(main_file_symbols);
 
+    // Shape definitions: the drawn ink that `symbol ... { body <shape>; }` names.
+    let mut shape_definitions = imported_shape_definitions;
+    let (main_file_shapes, shape_problems) = extract_shape_definitions(source_file);
+    shape_definitions.extend(main_file_shapes);
+    for problem in shape_problems {
+        diagnostics.push(types::Diagnostic::new(
+            problem,
+            rowan::TextRange::empty(rowan::TextSize::from(0)),
+        ));
+    }
+
     let mut layout_definitions = imported_layout_definitions;
     let main_file_layouts = extract_layout_definitions(source_file);
     layout_definitions.extend(main_file_layouts);
@@ -514,6 +525,7 @@ pub fn analyze_with_base_path(source_file: &SourceFile, base_path: &std::path::P
         entity_attr_param_refs,
         placement_recipes, // Move ownership (Pass 8.5)
         symbol_definitions, // Move ownership (Pass 8.5)
+        shape_definitions,
         layout_definitions, // Move ownership (Pass 8.5)
     }
 }
@@ -3321,6 +3333,29 @@ pub fn extract_symbol_definitions(
 
     let mut definitions = std::collections::HashMap::new();
 
+    let body_of = |b: bhdl_ast::SymbolBodyHint| -> Option<bhdl_common::symbol::SymbolBody> {
+        Some(bhdl_common::symbol::SymbolBody { shape: b.shape()?, pin_map: b.pin_map(), when: b.when() })
+    };
+    let sides_of = |ast_sides: Vec<bhdl_ast::SymbolSide>| -> Vec<SymbolSide> {
+        let mut sides = Vec::new();
+        for ast_side in ast_sides {
+            let Some(pin_side) = ast_side.side().and_then(|s| PinSide::from_str(&s)) else { continue };
+            let mut entries = Vec::new();
+            // Collect bare pins
+            for pin in ast_side.pins() {
+                entries.push(SideEntry::Pin { name: pin });
+            }
+            // Collect groups
+            for group in ast_side.groups() {
+                let label = group.label().unwrap_or_default();
+                let pins = group.pins();
+                entries.push(SideEntry::Group { label, pins });
+            }
+            sides.push(SymbolSide { side: pin_side, entries });
+        }
+        sides
+    };
+
     for sym_def in source_file.symbols() {
         let entity_name = sym_def.name()
             .map(|t| t.text().to_string())
@@ -3330,44 +3365,139 @@ pub fn extract_symbol_definitions(
             continue;
         }
 
-        let body_hint = sym_def.body_hint();
-
-        let mut sides = Vec::new();
-        for ast_side in sym_def.sides() {
-            let side_name = match ast_side.side() {
-                Some(s) => s,
-                None => continue,
-            };
-            let pin_side = match PinSide::from_str(&side_name) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let mut entries = Vec::new();
-
-            // Collect bare pins
-            for pin in ast_side.pins() {
-                entries.push(SideEntry::Pin { name: pin });
-            }
-
-            // Collect groups
-            for group in ast_side.groups() {
-                let label = group.label().unwrap_or_default();
-                let pins = group.pins();
-                entries.push(SideEntry::Group { label, pins });
-            }
-
-            sides.push(SymbolSide { side: pin_side, entries });
-        }
+        let bodies: Vec<_> = sym_def.bodies().filter_map(&body_of).collect();
+        let body_hint = bodies.iter().find(|b| b.when.is_none()).map(|b| b.shape.clone());
+        let units = sym_def
+            .parts()
+            .map(|part| bhdl_common::symbol::SymbolUnit {
+                label: part.label().unwrap_or_default(),
+                bodies: part.bodies().filter_map(&body_of).collect(),
+                sides: sides_of(part.sides().collect()),
+            })
+            .collect();
 
         definitions.insert(entity_name.clone(), SymbolDefinition {
             entity_name,
             body_hint,
-            sides,
+            sides: sides_of(sym_def.sides().collect()),
+            bodies,
+            units,
         });
     }
 
     definitions
+}
+
+/// Extract `shape` definitions (the drawn ink and pin anchors of schematic
+/// symbols) from a parsed source file.
+///
+/// Returns the shapes and, for each shape that is not usable, a message
+/// saying why. A shape with a message is left out.
+pub fn extract_shape_definitions(
+    source_file: &SourceFile,
+) -> (std::collections::HashMap<String, bhdl_common::symbol::ShapeDefinition>, Vec<String>) {
+    use bhdl_common::symbol::{ShapeDefinition, ShapePin, ShapePrim};
+
+    let mut shapes = std::collections::HashMap::new();
+    let mut problems = Vec::new();
+    for def in source_file.shapes() {
+        let Some(name) = def.shape_name() else { continue };
+        let mut shape = ShapeDefinition { name: name.clone(), pins: Vec::new(), prims: Vec::new(), bounds: None };
+        let mut bad: Option<String> = None;
+        for st in def.statements() {
+            let has = |w: &str| st.words.iter().any(|x| x == w);
+            let p = &st.points;
+            let result: Result<(), String> = (|| {
+                match st.keyword.as_str() {
+                    "pin" => {
+                        let pin_name = st.words.first().cloned().ok_or("a pin needs a name")?;
+                        let at = *p.first().ok_or_else(|| format!("pin {pin_name} needs `at (x, y)`"))?;
+                        if at[0].fract() != 0.0 || at[1].fract() != 0.0 {
+                            return Err(format!(
+                                "pin {pin_name} is at ({}, {}); a pin must sit on the grid (whole units)",
+                                at[0], at[1]
+                            ));
+                        }
+                        if shape.pins.iter().any(|q| q.name == pin_name) {
+                            return Err(format!("pin {pin_name} is declared twice"));
+                        }
+                        let lead = if p.len() > 1 { p.clone() } else { Vec::new() };
+                        shape.pins.push(ShapePin {
+                            name: pin_name,
+                            at: [at[0] as i32, at[1] as i32],
+                            lead,
+                            optional: has("optional"),
+                        });
+                    }
+                    "line" | "polygon" => {
+                        if p.len() < 2 {
+                            return Err(format!("{} needs at least two points", st.keyword));
+                        }
+                        let closed = st.keyword == "polygon";
+                        shape.prims.push(ShapePrim::Line { pts: p.clone(), closed, fill: closed && has("fill") });
+                    }
+                    "rect" => {
+                        let (a, b) = (*p.first().ok_or("rect needs two corners")?, *p.get(1).ok_or("rect needs two corners")?);
+                        shape.prims.push(ShapePrim::Rect { a, b, fill: has("fill") });
+                    }
+                    "circle" => {
+                        let c = *p.first().ok_or("circle needs a centre")?;
+                        let r = *st.numbers.first().ok_or("circle needs `r <radius>`")?;
+                        shape.prims.push(ShapePrim::Circle { c, r, fill: has("fill") });
+                    }
+                    "arc" => {
+                        let c = *p.first().ok_or("arc needs a centre")?;
+                        let [r, from, to] = st.numbers[..] else {
+                            return Err("arc needs `r <radius> from <degrees> to <degrees>`".to_string());
+                        };
+                        shape.prims.push(ShapePrim::Arc { c, r, from, to });
+                    }
+                    "text" => {
+                        let at = *p.first().ok_or("text needs a position")?;
+                        let text = st.words.first().cloned().ok_or("text needs a string")?;
+                        shape.prims.push(ShapePrim::Text { at, text });
+                    }
+                    "bounds" => {
+                        let (a, b) = (*p.first().ok_or("bounds needs two corners")?, *p.get(1).ok_or("bounds needs two corners")?);
+                        shape.bounds = Some([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]);
+                    }
+                    other => return Err(format!("unknown statement `{other}`")),
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                bad.get_or_insert(e);
+            }
+        }
+        if bad.is_none() && shape.pins.is_empty() {
+            bad = Some("a shape needs at least one pin".to_string());
+        }
+        match bad {
+            Some(e) => problems.push(format!("shape {name}: {e}")),
+            None => {
+                shapes.insert(name, shape);
+            }
+        }
+    }
+    (shapes, problems)
+}
+
+/// Parse BHDL text that holds only `shape` definitions (a symbol library
+/// such as `bhdl-stdlib/symbols/discrete.bhdl`) without analysing it.
+pub fn parse_shape_library(
+    text: &str,
+) -> Result<std::collections::HashMap<String, bhdl_common::symbol::ShapeDefinition>, String> {
+    use rowan::ast::AstNode;
+    let parsed = bhdl_parser::parse(text);
+    if let Some(e) = parsed.errors().first() {
+        return Err(format!("{e:?}"));
+    }
+    let source = SourceFile::cast(parsed.syntax()).ok_or("not a BHDL source file")?;
+    let (shapes, problems) = extract_shape_definitions(&source);
+    match problems.into_iter().next() {
+        Some(p) => Err(p),
+        None => Ok(shapes),
+    }
 }
 
 /// Extract layout definitions from a parsed source file.

@@ -34,14 +34,14 @@
       "parts": [
         {"inst": "X1", "at": [14, 26], "symbol": "box", "w": 10, "pins": {"right": ["TIP", "GND=SLEEVE,SWITCH"]}},
         {"inst": "D1", "at": [36, 28]},
-        {"inst": "U1_u", "at": [76, 26], "symbol": "box", "w": 12, "label": "above", "pins": {"left": ["VIN"], "right": ["VOUT"], "bottom": ["GND"]}},
-        {"inst": "U2_u", "at": [140, 26], "symbol": "box", "w": 12, "label": "above", "pins": {"left": ["VIN", "EN"], "right": ["VOUT", "BP"], "bottom": ["GND"]}},
+        {"inst": "U1_u", "at": [76, 26], "w": 12, "label": "above"},
+        {"inst": "U2_u", "at": [140, 26], "w": 12, "label": "above"},
         {"inst": "U2_C_bp", "at": [158, 37], "rot": 90},
         {"inst": "R_on", "at": [200, 28], "rot": 90},
         {"inst": "LED_ON", "at": [200, 37], "rot": 90},
         {"inst": "F1", "at": [40, 88]},
         {"inst": "T1", "at": [66, 88], "rot": 270, "flip": true},
-        {"inst": "U5", "at": [40, 104], "symbol": "opamp", "unit": "A", "map": {"+": "IN_A_P", "-": "IN_A_N", "out": "OUT_A", "v+": "V_PLUS", "v-": "V_MINUS"}},
+        {"inst": "U5", "at": [40, 104], "unit": "A"},
         {"inst": "R10", "at": [24, 101], "rot": 90, "label": "left"},
         {"inst": "R11", "at": [24, 109], "rot": 90, "label": "left"},
         {"inst": "J_PWR", "at": [150, 82], "symbol": "box", "w": 8, "pins": {"left": ["IOREF=2", "RESET=3", "3V3=4", "5V=5", "VIN=8", "GND=6", "GND=7"]}}
@@ -215,7 +215,7 @@
         {"inst": "C13", "at": [46, 73], "rot": 90},
         {"inst": "U4_C_aref", "at": [34, 73], "rot": 90},
         {"inst": "ICSP1", "at": [146, 18], "symbol": "box", "w": 8, "pins": {"left": ["MISO=1", "SCK=3", "MOSI=4", "RESET=5", "VCC=2", "GND=6"]}},
-        {"inst": "U5", "at": [131, 84], "symbol": "opamp", "unit": "B", "flip": true, "map": {"+": "IN_B_P", "-": "IN_B_N", "out": "OUT_B"}},
+        {"inst": "U5", "at": [131, 84], "unit": "B", "flip": true},
         {"inst": "RL1", "at": [154, 84]},
         {"inst": "LED_L", "at": [166, 84]}
       ],

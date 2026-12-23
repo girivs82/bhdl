@@ -79,10 +79,10 @@ Grid units: 1 unit = 50 mil on paper = 10 px. Every pin lands on the grid.
     "boxes": [{ "title": "3.3 V REGULATOR", "rect": [124, 10, 186, 50] }],
     "parts": [
       { "inst": "R10", "at": [24, 101], "rot": 90 },
-      { "inst": "U2_u", "at": [140, 26], "symbol": "box", "w": 12,
-        "pins": { "left": ["VIN", "EN"], "right": ["VOUT", "BP"], "bottom": ["GND"] } },
-      { "inst": "U5", "at": [40, 104], "symbol": "opamp", "unit": "A",
-        "map": { "+": "IN_A_P", "-": "IN_A_N", "out": "OUT_A", "v+": "V_PLUS", "v-": "V_MINUS" } }
+      { "inst": "U2_u", "at": [140, 26], "w": 12 },
+      { "inst": "U5", "at": [40, 104], "unit": "A" },
+      { "inst": "J_PWR", "at": [150, 94], "symbol": "box", "w": 8,
+        "pins": { "left": ["IOREF=2", "RESET=3", "3V3=4", "5V=5", "VIN=8", "GND=6,7"] } }
     ],
     "wires": [ ["R10.2", "R11.1"], ["U2_u.EN", [134, 30], [134, 28]] ],
     "flags": [ { "at": "R11.2", "len": 1 }, { "at": [118, 28], "net": "VCC_5V", "len": 3 } ]
@@ -90,13 +90,30 @@ Grid units: 1 unit = 50 mil on paper = 10 px. Every pin lands on the grid.
 }
 ```
 
-**Parts.** `inst` is the BHDL handle. `at` is the centre of a discrete
-symbol, the top-left body corner of a box, the midpoint between the inputs
-of an op-amp. `rot` is 0/90/180/270 clockwise: a two-pin part at 0 has its
-first pin (`1`, `A`, `+`) on the left, at 90 on top. `flip` mirrors across
-the symbol's own axis. The symbol comes from the part's `component_class`
-unless `symbol` names one: `resistor capacitor capacitor_polarized inductor
-diode led zener schottky varistor fuse crystal switch nmos pmos opamp box`.
+**Parts.** `inst` is the BHDL handle. `at` is the origin of the part's
+shape (the centre of a two-terminal part, the midpoint between the inputs
+of an op-amp) or the top-left body corner of a box. `rot` is 0/90/180/270
+clockwise: a two-pin part at 0 has its first pin (`1`, `A`) on the left, at
+90 on top. `flip` mirrors the shape top-to-bottom before it is turned.
+
+**Symbols come from the standard library, not from the layout.** A part's
+`symbol` block in BHDL (specification §9.1) names a `shape` for a discrete
+part or lists the pin sides of an IC box; the shapes themselves are BHDL
+too (`bhdl-stdlib/symbols/discrete.bhdl`). So a layout normally says only
+where a part sits. What is drawn, first match wins:
+
+1. `symbol` in the layout: `"box"`, or the name of any shape in scope.
+   `map` then binds shape pins to part pins where the names differ
+   (`{ "INP": "IN_A_P" }`).
+2. the unit of the part's symbol block that `unit` names (`part "A" { … }`);
+3. the block's `body`: the one whose `when` matches the instance, else the
+   unconditional one;
+4. a box with the block's pin sides;
+5. with no symbol block, the shape for the part's `component_class`, and
+   failing that a box with inputs and power on the left.
+
+A drawing may still override a box's `pins` for one sheet, the way an
+engineer redraws a connector to suit the page.
 
 **Boxes.** `pins` lists each side top-to-bottom / left-to-right at a pitch
 of 2 units, the first left/right pin 2 units below the top edge. `""`
@@ -105,7 +122,10 @@ one pin for several (they must share a net). A box pin sits 2 units
 outside the body.
 
 **One instance, several symbols.** Place the same `inst` more than once
-with different pins and a `unit` letter (a dual op-amp as `U6A`, `U6B`).
+with a different `unit` each time (a dual op-amp as `U6A`, `U6B`). The
+units are the `part` blocks of the part's symbol; a unit the part does not
+declare is an error. For a part without units, `unit` is only the letter
+after the reference and each placement gives its own `pins`.
 
 **Wire points.** `[x, y]`; `"R1.2"` (a pin); `"x=40"`, `"y=12"` (move to a
 column / row); `"dx=5"`, `"dy=-3"`. Points not on a common row or column
@@ -153,7 +173,10 @@ silently draw nothing.
   verification fails loudly. The follow-up is a truthful fallback — draw
   what still verifies and put new parts in a flagged strip — plus a
   hand-off to the agent to redraw only the affected block.
-* **Symbol library** is small; anything unknown is a box.
+* **Symbol library** is small (two-terminal parts, FETs, BJTs, op-amps);
+  a part with no shape is a box. A `symbol` block cannot yet draw several
+  physical pins as one (a layout's `"GND=GND1,GND2"` can), and there is no
+  importer yet that turns an SVG or a KiCad symbol into a `shape` block.
 * **Root sheet.** Sheets are flat and joined by labels; there is no
   top-level block diagram with sheet pins yet.
 * **KiCad export.** The resolved geometry (parts, pin points, segments,

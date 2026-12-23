@@ -29,6 +29,10 @@ pub struct InstView {
     /// FET channel etc. — attributes that pick a symbol variant.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hints: BTreeMap<String, String>,
+    /// Every attribute of the instance: what a symbol's
+    /// `body <shape> when <attribute> == "<value>"` is tested against.
+    #[serde(skip)]
+    pub attrs: BTreeMap<String, String>,
     pub pins: BTreeMap<String, PinView>,
 }
 
@@ -112,7 +116,7 @@ pub fn net_view(netlist: &Netlist, board: &str) -> NetView {
             continue;
         }
         let mut hints = BTreeMap::new();
-        for key in ["channel", "color", "part_no", "symbol_variant"] {
+        for key in ["channel", "transistor_type", "color", "part_no", "symbol_variant"] {
             if let Some(v) = inst.attributes.get(key) {
                 hints.insert(key.to_string(), v.clone());
             }
@@ -126,6 +130,7 @@ pub fn net_view(netlist: &Netlist, board: &str) -> NetView {
                 value: crate::v4::svg::value_of(netlist, &inst.name),
                 parent: inst.attributes.get("expansion_parent").cloned(),
                 hints,
+                attrs: inst.attributes.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 pins,
             },
         );

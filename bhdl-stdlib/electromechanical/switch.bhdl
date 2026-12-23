@@ -14,6 +14,8 @@
 //
 // Grammar discipline: parser-compatible v2.0 subset.
 
+import { push_button } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity SW_Push(part_no: string = "") {
     pin A: signal inout;     //                                 (pin 1)
     pin B: signal inout;     //                                 (pin 2)
@@ -47,3 +49,6 @@ entity SW_Tactile_4Pad(part_no: string = "") {
     attribute pads            = 5;
     attribute part_number     = part_no;
 }
+
+// Schematic symbol.
+symbol SW_Push { body push_button { 1 = A, 2 = B } }

@@ -7,6 +7,8 @@
 // the rating caller-supplied rather than hardcoded is the Real-Data-Policy
 // improvement that motivated folding the old passives/ generics into here.
 
+import { capacitor, capacitor_polarized } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity Cap(value: capacitance, voltage: voltage = 50V) {
     pin 1: signal inout;
     pin 2: signal inout;
@@ -98,3 +100,8 @@ entity ElectrolyticCap(value: capacitance, voltage: voltage) {
     attribute data_source = "class-point: Nichicon VZ 100uF/25V (esr)";
     attribute kicad_symbol = "Device:CP";
 }
+
+// Schematic symbols.
+symbol Cap { body capacitor; }
+symbol CC0603_X5R_10uF_6V3 { body capacitor; }
+symbol ElectrolyticCap { body capacitor_polarized { 1 = pos, 2 = neg } }

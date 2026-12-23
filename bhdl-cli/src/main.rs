@@ -4883,7 +4883,12 @@ struct DrawnOpts {
 
 /// Authored schematic: emit the brief, and/or resolve + verify + render a
 /// layout file against this netlist.
-fn run_drawn(netlist: &bhdl_netlist::Netlist, source_path: &Path, opts: &DrawnOpts) -> Result<()> {
+fn run_drawn(
+    netlist: &bhdl_netlist::Netlist,
+    analysis: &bhdl_analyzer::AnalysisResult,
+    source_path: &Path,
+    opts: &DrawnOpts,
+) -> Result<()> {
     if opts.brief.is_none() && opts.layout.is_none() && opts.drawn.is_none() {
         return Ok(());
     }
@@ -4911,7 +4916,11 @@ fn run_drawn(netlist: &bhdl_netlist::Netlist, source_path: &Path, opts: &DrawnOp
         .map_err(|e| anyhow::anyhow!("cannot read layout {}: {e}", layout_path.display()))?;
     let layout: bhdl_schematic::drawn::DrawnLayout = serde_json::from_str(&text)
         .map_err(|e| anyhow::anyhow!("layout {}: {e}", layout_path.display()))?;
-    let doc = bhdl_schematic::drawn::resolve(&layout, &view);
+    // Symbols come from the board's own source and imports: `symbol`
+    // blocks pick a `shape` or lay out a box, `shape` blocks hold the ink.
+    let library = bhdl_schematic::drawn::SymbolLibrary::new(&analysis.symbol_definitions, &analysis.shape_definitions)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let doc = bhdl_schematic::drawn::resolve(&layout, &view, &library);
     let sheets = bhdl_schematic::drawn::render(&doc);
     let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| board.clone());
     let mut outs = Vec::new();
@@ -5147,7 +5156,7 @@ async fn run_visualization(source_file: &SourceFile, input_content: &str, output
         (bound, n_sheets)
     };
 
-    run_drawn(&netlist, source_path, drawn_opts)?;
+    run_drawn(&netlist, &analysis, source_path, drawn_opts)?;
 
     // Auto-create input filter caps for rails with |> input_filtering in stage chain
     if let Some(ref flow_tracker) = analysis.flow_tracker {

@@ -7,6 +7,8 @@
 // 1N4007 class) override vf and ratings at the call site as they
 // already do; the junction defaults still beat the previous state of
 // NO junction data at all.
+import { diode, schottky } from "bhdl-stdlib/symbols/discrete.bhdl";
+
 entity Diode(vf: voltage = 0.7V) {
     // Passive two-terminal conduction path — NOT a driven pin pair. `in`/
     // `out` here made ERC001 read a catch diode's cathode on a switch node
@@ -47,3 +49,7 @@ entity SchottkyDiode(vf: voltage = 0.32V) {
     attribute data_source     = "class-point: 1N5819 (Vishay)";
     attribute kicad_symbol = "Device:D_Schottky";
 }
+
+// Schematic symbols.
+symbol Diode { body diode; }
+symbol SchottkyDiode { body schottky; }

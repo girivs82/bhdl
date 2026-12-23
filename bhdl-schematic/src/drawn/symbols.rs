@@ -1,17 +1,76 @@
-//! Symbol geometry. The author never types a pin coordinate: a symbol is
-//! chosen from the part's class (or named in the layout), and this module
-//! says where its pins land on the grid and what ink it puts down.
+//! Symbol geometry. The author never types a pin coordinate: a part's
+//! symbol comes from the standard library, and this module says where its
+//! pins land on the grid and what ink it puts down.
 //!
-//! Local frame: grid units, x right, y down. Two-pin symbols lie
-//! horizontally with the first pin at (−3, 0) and the second at (3, 0).
+//! Nothing is drawn from Rust tables. A discrete part's ink is a `shape`
+//! written in BHDL (`bhdl-stdlib/symbols/`), named by the part's
+//! `symbol <Entity> { body <shape>; }` block; an IC is a box whose pin
+//! sides come from the same block. A layout may override either for one
+//! drawing.
+//!
+//! Local frame: grid units, x right, y down.
+
+use std::collections::{BTreeMap, HashMap};
+
+use bhdl_common::symbol::{
+    select_body, ShapeDefinition, ShapePrim, SideEntry, SymbolBody, SymbolDefinition, SymbolSide as DefSide,
+};
 
 use super::brief::InstView;
-use super::layout::PartPlace;
+use super::layout::{PartPlace, SidePins};
 
-/// Half-length of a two-pin symbol (pin to centre), grid units.
-pub const HALF: f64 = 3.0;
 /// Pin pitch and pin stub length of a box symbol.
 pub const PITCH: i32 = 2;
+
+/// The shapes shipped with the toolchain, compiled in so a board that
+/// imports no symbol file still draws its discretes properly.
+const BUILTIN_SHAPES: &str = include_str!("../../../bhdl-stdlib/symbols/discrete.bhdl");
+
+/// Every `symbol` and `shape` definition a drawing can use.
+#[derive(Debug, Clone, Default)]
+pub struct SymbolLibrary {
+    /// `symbol <Entity> { ... }` blocks, keyed by entity name.
+    pub symbols: HashMap<String, SymbolDefinition>,
+    /// `shape <name> { ... }` blocks, keyed by shape name.
+    pub shapes: HashMap<String, ShapeDefinition>,
+}
+
+impl SymbolLibrary {
+    /// The definitions a board's own source and imports supplied, over the
+    /// built-in shapes.
+    pub fn new(
+        symbols: &HashMap<String, SymbolDefinition>,
+        shapes: &HashMap<String, ShapeDefinition>,
+    ) -> Result<Self, String> {
+        let mut lib = Self::builtin()?;
+        lib.symbols = symbols.clone();
+        lib.shapes.extend(shapes.iter().map(|(k, v)| (k.clone(), v.clone())));
+        Ok(lib)
+    }
+
+    /// Only the built-in shapes.
+    pub fn builtin() -> Result<Self, String> {
+        let shapes = bhdl_analyzer::parse_shape_library(BUILTIN_SHAPES)
+            .map_err(|e| format!("built-in symbol shapes: {e}"))?;
+        Ok(Self { symbols: HashMap::new(), shapes })
+    }
+
+    /// The symbol block for an entity. A specialised entity
+    /// (`TPS54331_3V3`) uses its base entity's block.
+    fn symbol_for(&self, entity: &str) -> Option<&SymbolDefinition> {
+        self.symbols.get(entity).or_else(|| {
+            self.symbols
+                .values()
+                .filter(|d| {
+                    entity
+                        .strip_prefix(d.entity_name.as_str())
+                        .map(|rest| rest.starts_with('_') || rest.starts_with('<'))
+                        .unwrap_or(false)
+                })
+                .max_by_key(|d| d.entity_name.len())
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Prim {
@@ -46,16 +105,19 @@ pub struct Symbol {
     /// Body bounding box x0, y0, x1, y1 (no pin stubs).
     pub body: [f64; 4],
     pub is_box: bool,
-    /// Extra glyphs inside the body ("+", "−").
+    /// Fixed text inside the body ("+", "−").
     pub glyphs: Vec<([f64; 2], String)>,
+    /// Where the shape itself puts the part's labels: text containing
+    /// `{refdes}` or `{value}`.
+    pub labels: Vec<([f64; 2], String)>,
+    /// Pins the shape cannot be drawn without: 2 for a passive, 3 for a
+    /// transistor or an amplifier.
+    pub terminals: usize,
 }
 
-/// Which symbol a part gets when the layout does not say.
-pub fn default_kind(inst: &InstView) -> String {
-    let class = inst.class.as_str();
-    let entity = inst.entity.as_str();
-    let n = inst.pins.len();
-    let k = match class {
+/// The shape a part gets when neither its entity nor the layout names one.
+fn class_shape(inst: &InstView) -> &'static str {
+    match inst.class.as_str() {
         "resistor" => "resistor",
         "capacitor" => "capacitor",
         "inductor" | "ferrite_bead" => "inductor",
@@ -65,47 +127,9 @@ pub fn default_kind(inst: &InstView) -> String {
         "varistor" => "varistor",
         "fuse" => "fuse",
         "crystal" => "crystal",
-        "pushbutton" | "switch" => "switch",
-        "mosfet" => {
-            if inst.hints.get("channel").map(|c| c.contains('p')).unwrap_or(false) { "pmos" } else { "nmos" }
-        }
-        _ => {
-            if entity == "LED" {
-                "led"
-            } else if entity.contains("Diode") {
-                "diode"
-            } else if n == 2 {
-                "generic2"
-            } else {
-                "box"
-            }
-        }
-    };
-    k.to_string()
-}
-
-fn two_pin_order(inst: &InstView) -> Result<(String, String, Option<String>), String> {
-    let names: Vec<&String> = inst.pins.keys().collect();
-    let has = |n: &str| inst.pins.contains_key(n);
-    let pair = [("1", "2"), ("A", "K"), ("A", "B"), ("+", "-"), ("P", "N")]
-        .iter()
-        .find(|(a, b)| has(a) && has(b))
-        .map(|(a, b)| (a.to_string(), b.to_string()));
-    let (a, b) = match pair {
-        Some(p) => p,
-        None if names.len() == 2 => (names[0].clone(), names[1].clone()),
-        None => return Err(format!("no two-pin symbol fits pins {names:?}")),
-    };
-    let rest: Vec<&&String> = names.iter().filter(|n| ***n != a && ***n != b).collect();
-    let connected_rest: Vec<String> = rest
-        .iter()
-        .filter(|n| inst.pins[n.as_str()].net.is_some())
-        .map(|n| n.to_string())
-        .collect();
-    match connected_rest.len() {
-        0 => Ok((a, b, None)),
-        1 => Ok((a, b, Some(connected_rest[0].clone()))),
-        _ => Err(format!("two-pin symbol cannot carry pins {connected_rest:?}; use symbol \"box\"")),
+        "pushbutton" | "switch" => "push_button",
+        _ if inst.pins.len() == 2 => "generic2",
+        _ => "box",
     }
 }
 
@@ -113,109 +137,210 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64, fill: bool) -> Prim {
     Prim::Poly { pts: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]], closed: true, fill }
 }
 
-fn leads(inner: f64) -> Vec<Prim> {
-    vec![Prim::Line([-HALF, 0.0], [-inner, 0.0]), Prim::Line([inner, 0.0], [HALF, 0.0])]
+/// Bind a shape's pins to an instance's pins.
+///
+/// `explicit` is the entity's own map (or the layout's). A shape pin that
+/// it leaves out takes the instance pin of the same name. Only when the
+/// part has no symbol block at all (`guess`) are the usual two-terminal
+/// name pairs tried.
+fn bind_pins(
+    shape: &ShapeDefinition,
+    inst: &InstView,
+    explicit: &BTreeMap<String, String>,
+    guess: bool,
+) -> Result<Vec<Option<String>>, String> {
+    let mut bound: Vec<Option<String>> = Vec::new();
+    for sp in &shape.pins {
+        let target = match explicit.get(&sp.name) {
+            Some(t) if inst.pins.contains_key(t) => Some(t.clone()),
+            Some(t) => {
+                return Err(format!(
+                    "shape \"{}\" pin {} is mapped to pin \"{t}\", which {} does not have",
+                    shape.name, sp.name, inst.entity
+                ))
+            }
+            None if inst.pins.contains_key(&sp.name) => Some(sp.name.clone()),
+            None => None,
+        };
+        bound.push(target);
+    }
+    for unknown in explicit.keys().filter(|k| !shape.pins.iter().any(|sp| &sp.name == *k)) {
+        return Err(format!("shape \"{}\" has no pin \"{unknown}\" to map", shape.name));
+    }
+    let taken = |bound: &Vec<Option<String>>, n: &str| bound.iter().flatten().any(|b| b == n);
+    if guess {
+        let open: Vec<usize> = (0..shape.pins.len()).filter(|&i| bound[i].is_none() && !shape.pins[i].optional).collect();
+        if open.len() == 2 {
+            let has = |n: &str| inst.pins.contains_key(n) && !taken(&bound, n);
+            let pair = [("1", "2"), ("A", "K"), ("A", "B"), ("+", "-"), ("P", "N"), ("pos", "neg")]
+                .iter()
+                .find(|(a, b)| has(a) && has(b))
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .or_else(|| {
+                    let free: Vec<&String> = inst.pins.keys().filter(|n| !taken(&bound, n)).collect();
+                    (free.len() == 2).then(|| (free[0].clone(), free[1].clone()))
+                });
+            if let Some((a, b)) = pair {
+                bound[open[0]] = Some(a);
+                bound[open[1]] = Some(b);
+            }
+        }
+        // One connected pin left over and one spare leg: a grounded case.
+        let spare: Vec<usize> = (0..shape.pins.len()).filter(|&i| bound[i].is_none() && shape.pins[i].optional).collect();
+        let left_over: Vec<&String> = inst
+            .pins
+            .iter()
+            .filter(|(n, p)| p.net.is_some() && !taken(&bound, n))
+            .map(|(n, _)| n)
+            .collect();
+        if spare.len() == 1 && left_over.len() == 1 {
+            bound[spare[0]] = Some(left_over[0].clone());
+        }
+    }
+    for (sp, b) in shape.pins.iter().zip(&bound) {
+        if b.is_none() && !sp.optional {
+            return Err(format!(
+                "shape \"{}\" needs its pin {} bound, and {} has no pin of that name; map it in the part's `symbol` block ({} has pins {:?})",
+                shape.name,
+                sp.name,
+                inst.entity,
+                inst.entity,
+                inst.pins.keys().collect::<Vec<_>>()
+            ));
+        }
+    }
+    Ok(bound)
 }
 
-fn two_pin_prims(kind: &str) -> Option<(Vec<Prim>, [f64; 4])> {
-    let mut p;
-    let body;
-    match kind {
-        "resistor" | "generic2" => {
-            p = leads(1.6);
-            p.push(rect(-1.6, -0.6, 1.6, 0.6, true));
-            body = [-1.6, -0.6, 1.6, 0.6];
-        }
-        "varistor" => {
-            p = leads(1.6);
-            p.push(rect(-1.6, -0.6, 1.6, 0.6, true));
-            p.push(Prim::Poly { pts: vec![[-2.0, 1.1], [-1.4, 1.1], [1.4, -1.1]], closed: false, fill: false });
-            body = [-1.6, -1.1, 1.6, 1.1];
-        }
-        "fuse" => {
-            p = vec![Prim::Line([-HALF, 0.0], [HALF, 0.0])];
-            p.insert(0, rect(-1.5, -0.55, 1.5, 0.55, true));
-            body = [-1.5, -0.55, 1.5, 0.55];
-        }
-        "capacitor" => {
-            p = leads(0.3);
-            p.push(Prim::Line([-0.3, -1.1], [-0.3, 1.1]));
-            p.push(Prim::Line([0.3, -1.1], [0.3, 1.1]));
-            body = [-0.3, -1.1, 0.3, 1.1];
-        }
-        "capacitor_polarized" => {
-            p = leads(0.3);
-            p.push(Prim::Line([-0.3, -1.1], [-0.3, 1.1]));
-            p.push(Prim::Poly {
-                pts: vec![[0.65, -1.1], [0.4, -0.6], [0.3, 0.0], [0.4, 0.6], [0.65, 1.1]],
-                closed: false,
-                fill: false,
-            });
-            p.push(Prim::Line([-1.3, -0.8], [-0.7, -0.8]));
-            p.push(Prim::Line([-1.0, -1.1], [-1.0, -0.5]));
-            body = [-0.3, -1.1, 0.65, 1.1];
-        }
-        "inductor" => {
-            p = leads(1.6);
-            for h in 0..4 {
-                let cx = -1.2 + 0.8 * h as f64;
-                let pts = (0..=8)
-                    .map(|i| {
-                        let a = std::f64::consts::PI * (1.0 - i as f64 / 8.0);
-                        [cx + 0.4 * a.cos(), -0.55 * a.sin()]
-                    })
-                    .collect();
-                p.push(Prim::Poly { pts, closed: false, fill: false });
+/// A circular arc as a polyline. Degrees from +x towards +y.
+fn arc_points(c: [f64; 2], r: f64, from: f64, to: f64) -> Vec<[f64; 2]> {
+    let steps = ((to - from).abs() / 15.0).ceil().max(2.0) as usize;
+    (0..=steps)
+        .map(|i| {
+            let a = (from + (to - from) * i as f64 / steps as f64).to_radians();
+            [c[0] + r * a.cos(), c[1] + r * a.sin()]
+        })
+        .collect()
+}
+
+/// Build a shape's symbol in its local frame.
+fn build_shape(
+    shape: &ShapeDefinition,
+    inst: &InstView,
+    explicit: &BTreeMap<String, String>,
+    guess: bool,
+) -> Result<Symbol, String> {
+    let bound = bind_pins(shape, inst, explicit, guess)?;
+    let mut prims = Vec::new();
+    let (mut glyphs, mut labels) = (Vec::new(), Vec::new());
+    // Extent of the body strokes.
+    let mut ext = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut grow = |p: [f64; 2]| {
+        ext = [ext[0].min(p[0]), ext[1].min(p[1]), ext[2].max(p[0]), ext[3].max(p[1])];
+    };
+    for prim in &shape.prims {
+        match prim {
+            ShapePrim::Line { pts, closed, fill } => {
+                pts.iter().for_each(|p| grow(*p));
+                if pts.len() == 2 && !closed {
+                    prims.push(Prim::Line(pts[0], pts[1]));
+                } else {
+                    prims.push(Prim::Poly { pts: pts.clone(), closed: *closed, fill: *fill });
+                }
             }
-            body = [-1.6, -0.6, 1.6, 0.2];
-        }
-        "diode" | "led" | "zener" | "schottky" => {
-            p = leads(0.8);
-            p.push(Prim::Poly { pts: vec![[-0.8, -0.8], [-0.8, 0.8], [0.8, 0.0]], closed: true, fill: true });
-            p.push(Prim::Line([0.8, -0.8], [0.8, 0.8]));
-            match kind {
-                "zener" => {
-                    p.push(Prim::Line([0.8, -0.8], [0.45, -1.0]));
-                    p.push(Prim::Line([0.8, 0.8], [1.15, 1.0]));
-                }
-                "schottky" => {
-                    p.push(Prim::Poly { pts: vec![[0.8, -0.8], [0.45, -0.8], [0.45, -0.55]], closed: false, fill: false });
-                    p.push(Prim::Poly { pts: vec![[0.8, 0.8], [1.15, 0.8], [1.15, 0.55]], closed: false, fill: false });
-                }
-                "led" => {
-                    for dx in [-0.5, 0.25] {
-                        let (a, b) = ([dx, -1.0], [dx + 0.6, -1.75]);
-                        p.push(Prim::Line(a, b));
-                        p.push(Prim::Poly {
-                            pts: vec![[b[0] - 0.32, b[1] + 0.08], b, [b[0] - 0.06, b[1] + 0.34]],
-                            closed: false,
-                            fill: false,
-                        });
-                    }
-                }
-                _ => {}
+            ShapePrim::Rect { a, b, fill } => {
+                grow(*a);
+                grow(*b);
+                prims.push(rect(a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1]), *fill));
             }
-            body = [-0.8, if kind == "led" { -1.75 } else { -0.8 }, 0.8, 0.8];
+            ShapePrim::Circle { c, r, fill } => {
+                grow([c[0] - r, c[1] - r]);
+                grow([c[0] + r, c[1] + r]);
+                prims.push(Prim::Circle { c: *c, r: *r, fill: *fill });
+            }
+            ShapePrim::Arc { c, r, from, to } => {
+                let pts = arc_points(*c, *r, *from, *to);
+                pts.iter().for_each(|p| grow(*p));
+                prims.push(Prim::Poly { pts, closed: false, fill: false });
+            }
+            ShapePrim::Text { at, text } => {
+                if text.contains("{refdes}") || text.contains("{value}") {
+                    labels.push((*at, text.clone()));
+                } else {
+                    glyphs.push((*at, text.clone()));
+                }
+            }
         }
-        "crystal" => {
-            p = leads(0.9);
-            p.push(Prim::Line([-0.9, -0.9], [-0.9, 0.9]));
-            p.push(Prim::Line([0.9, -0.9], [0.9, 0.9]));
-            p.push(rect(-0.45, -1.15, 0.45, 1.15, true));
-            body = [-0.9, -1.15, 0.9, 1.15];
-        }
-        "switch" => {
-            p = leads(1.0);
-            p.push(Prim::Circle { c: [-1.0, 0.0], r: 0.22, fill: true });
-            p.push(Prim::Circle { c: [1.0, 0.0], r: 0.22, fill: true });
-            p.push(Prim::Line([-1.15, -0.75], [1.15, -0.75]));
-            p.push(Prim::Line([0.0, -0.75], [0.0, -1.5]));
-            p.push(Prim::Line([-0.45, -1.5], [0.45, -1.5]));
-            body = [-1.2, -1.5, 1.2, 0.25];
-        }
-        _ => return None,
     }
-    Some((p, body))
+    // Leads go down after the body so a filled outline does not hide them.
+    let mut pins = Vec::new();
+    for (sp, target) in shape.pins.iter().zip(bound) {
+        let Some(target) = target else { continue };
+        match sp.lead.len() {
+            0 | 1 => {}
+            2 => prims.push(Prim::Line(sp.lead[0], sp.lead[1])),
+            _ => prims.push(Prim::Poly { pts: sp.lead.clone(), closed: false, fill: false }),
+        }
+        pins.push(SymPin { names: vec![target], at: sp.at, label: None });
+    }
+    let body = shape.bounds.unwrap_or_else(|| {
+        if ext[0].is_finite() {
+            ext
+        } else {
+            let (xs, ys): (Vec<f64>, Vec<f64>) = shape.pins.iter().map(|p| (p.at[0] as f64, p.at[1] as f64)).unzip();
+            let lo = |v: &Vec<f64>| v.iter().cloned().fold(f64::INFINITY, f64::min);
+            let hi = |v: &Vec<f64>| v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            [lo(&xs), lo(&ys), hi(&xs), hi(&ys)]
+        }
+    });
+    Ok(Symbol {
+        kind: shape.name.clone(),
+        prims,
+        pins,
+        body,
+        is_box: false,
+        glyphs,
+        labels,
+        terminals: shape.pins.iter().filter(|p| !p.optional).count(),
+    })
+}
+
+/// A `symbol` block's sides as a layout's side lists: pins the instance
+/// does not have are dropped, a labelled group is set off by a gap.
+fn sides_from_def(def_sides: &[DefSide], inst: &InstView) -> SidePins {
+    let mut out = SidePins::default();
+    for side in def_sides {
+        let list = match side.side {
+            bhdl_common::symbol::PinSide::Left => &mut out.left,
+            bhdl_common::symbol::PinSide::Right => &mut out.right,
+            bhdl_common::symbol::PinSide::Top => &mut out.top,
+            bhdl_common::symbol::PinSide::Bottom => &mut out.bottom,
+        };
+        let gap = |list: &mut Vec<String>| {
+            if list.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                list.push(String::new());
+            }
+        };
+        for entry in &side.entries {
+            match entry {
+                SideEntry::Pin { name } if inst.pins.contains_key(name) => list.push(name.clone()),
+                SideEntry::Pin { .. } => {}
+                SideEntry::Group { pins, .. } => {
+                    let present: Vec<&String> = pins.iter().filter(|p| inst.pins.contains_key(*p)).collect();
+                    if present.is_empty() {
+                        continue;
+                    }
+                    gap(list);
+                    list.extend(present.into_iter().cloned());
+                    list.push(String::new());
+                }
+            }
+        }
+        while list.last().map(|l| l.is_empty()).unwrap_or(false) {
+            list.pop();
+        }
+    }
+    out
 }
 
 fn text_units(s: &str) -> f64 {
@@ -235,15 +360,25 @@ fn side_entry(e: &str) -> Option<(String, Vec<String>)> {
     }
 }
 
-fn build_box(inst: &InstView, place: &PartPlace) -> Result<Symbol, String> {
+/// Build a box symbol. Pin sides come from the layout if it gives them,
+/// else from the part's `symbol` block (`declared`); `complete` adds the
+/// connected pins the block left out, inputs and power on the left.
+fn build_box(inst: &InstView, place: &PartPlace, declared: Option<SidePins>, complete: bool) -> Result<Symbol, String> {
     let sides = place.pins.clone().unwrap_or_else(|| {
-        // No arrangement given: inputs/power left, the rest right, in name order.
-        let mut s = super::layout::SidePins::default();
-        for (name, pin) in &inst.pins {
-            if pin.net.is_none() {
-                continue;
+        let mut s = declared.unwrap_or_default();
+        if complete {
+            let listed: Vec<String> = [&s.left, &s.right, &s.top, &s.bottom]
+                .iter()
+                .flat_map(|v| v.iter())
+                .filter_map(|e| side_entry(e))
+                .flat_map(|(_, names)| names)
+                .collect();
+            for (name, pin) in &inst.pins {
+                if pin.net.is_none() || listed.contains(name) {
+                    continue;
+                }
+                if matches!(pin.dir, "in" | "power" | "ground") { s.left.push(name.clone()) } else { s.right.push(name.clone()) }
             }
-            if matches!(pin.dir, "in" | "power" | "ground") { s.left.push(name.clone()) } else { s.right.push(name.clone()) }
         }
         s
     });
@@ -292,77 +427,16 @@ fn build_box(inst: &InstView, place: &PartPlace) -> Result<Symbol, String> {
         let x = centre(b.len()) + PITCH * i as i32;
         add(e, [x, h + PITCH], [x as f64, hf], Side::Bottom);
     }
-    Ok(Symbol { kind: "box".into(), prims, pins, body: [0.0, 0.0, wf, hf], is_box: true, glyphs: Vec::new() })
-}
-
-fn build_opamp(inst: &InstView, place: &PartPlace) -> Result<Symbol, String> {
-    let role = |r: &str| -> Result<Option<String>, String> {
-        match place.map.get(r) {
-            None => Ok(None),
-            Some(p) if inst.pins.contains_key(p) => Ok(Some(p.clone())),
-            Some(p) => Err(format!("op-amp role \"{r}\" names pin \"{p}\", which does not exist")),
-        }
-    };
-    let need = |r: &str| role(r)?.ok_or_else(|| format!("op-amp symbol needs map[\"{r}\"]"));
-    let (plus, minus, out) = (need("+")?, need("-")?, need("out")?);
-    // Inverting input on top by default; `flip` puts the non-inverting one there.
-    let (top, bot, gtop, gbot) = if place.flip { (plus, minus, "+", "−") } else { (minus, plus, "−", "+") };
-    let mut prims = vec![
-        Prim::Poly { pts: vec![[2.0, -4.0], [2.0, 4.0], [10.0, 0.0]], closed: true, fill: true },
-        Prim::Line([0.0, -2.0], [2.0, -2.0]),
-        Prim::Line([0.0, 2.0], [2.0, 2.0]),
-        Prim::Line([10.0, 0.0], [12.0, 0.0]),
-    ];
-    let mut pins = vec![
-        SymPin { names: vec![top], at: [0, -2], label: None },
-        SymPin { names: vec![bot], at: [0, 2], label: None },
-        SymPin { names: vec![out], at: [12, 0], label: None },
-    ];
-    if let Some(vp) = role("v+")? {
-        prims.push(Prim::Line([6.0, -2.0], [6.0, -4.0]));
-        pins.push(SymPin { names: vec![vp], at: [6, -4], label: None });
-    }
-    if let Some(vn) = role("v-")? {
-        prims.push(Prim::Line([6.0, 2.0], [6.0, 4.0]));
-        pins.push(SymPin { names: vec![vn], at: [6, 4], label: None });
-    }
+    let terminals = pins.len();
     Ok(Symbol {
-        kind: "opamp".into(),
+        kind: "box".into(),
         prims,
         pins,
-        body: [2.0, -4.0, 10.0, 4.0],
-        is_box: false,
-        glyphs: vec![([3.2, -2.0], gtop.into()), ([3.2, 2.0], gbot.into())],
-    })
-}
-
-fn build_mosfet(inst: &InstView, p_channel: bool) -> Result<Symbol, String> {
-    for n in ["G", "D", "S"] {
-        if !inst.pins.contains_key(n) {
-            return Err(format!("FET symbol needs a pin named \"{n}\""));
-        }
-    }
-    // Gate left, drain up, source down. Arrow on the source leg: into the
-    // channel for N, out of it for P.
-    let tip = if p_channel { [-0.3, 1.2] } else { [-1.5, 1.2] };
-    let back = if p_channel { -0.95 } else { -0.85 };
-    let prims = vec![
-        Prim::Circle { c: [-0.8, 0.0], r: 2.3, fill: true },
-        Prim::Line([-4.0, 0.0], [-2.1, 0.0]),
-        Prim::Line([-2.1, -1.4], [-2.1, 1.4]),
-        Prim::Line([-1.5, -1.8], [-1.5, 1.8]),
-        Prim::Poly { pts: vec![[-1.5, -1.2], [0.0, -1.2], [0.0, -4.0]], closed: false, fill: false },
-        Prim::Poly { pts: vec![[-1.5, 1.2], [0.0, 1.2], [0.0, 4.0]], closed: false, fill: false },
-        Prim::Poly { pts: vec![[back, 0.85], tip, [back, 1.55]], closed: false, fill: false },
-    ];
-    let pin = |n: &str, at| SymPin { names: vec![n.to_string()], at, label: None };
-    Ok(Symbol {
-        kind: if p_channel { "pmos" } else { "nmos" }.into(),
-        prims,
-        pins: vec![pin("G", [-4, 0]), pin("D", [0, -4]), pin("S", [0, 4])],
-        body: [-3.1, -2.3, 1.5, 2.3],
-        is_box: false,
+        body: [0.0, 0.0, wf, hf],
+        is_box: true,
         glyphs: Vec::new(),
+        labels: Vec::new(),
+        terminals,
     })
 }
 
@@ -375,31 +449,93 @@ fn xf(p: [f64; 2], rot: i32, flip: bool) -> [f64; 2] {
 }
 
 /// Build a part's symbol in WORLD grid coordinates.
-pub fn build(inst: &InstView, place: &PartPlace, at: [i32; 2]) -> Result<Symbol, String> {
+///
+/// What is drawn, in order of precedence: the layout's `symbol`; the unit
+/// of the part's `symbol` block that the layout's `unit` names; the block's
+/// `body` (the one whose `when` matches the instance, else the plain one);
+/// a box with the block's pin sides; the shape for the part's class; a box.
+pub fn build(inst: &InstView, place: &PartPlace, at: [i32; 2], lib: &SymbolLibrary) -> Result<Symbol, String> {
     if place.rot % 90 != 0 {
         return Err(format!("rot must be a multiple of 90, got {}", place.rot));
     }
-    let kind = place.symbol.clone().unwrap_or_else(|| default_kind(inst));
-    let (mut sym, rot, flip) = match kind.as_str() {
-        "box" => (build_box(inst, place)?, 0, false),
-        "opamp" => (build_opamp(inst, place)?, 0, false),
-        "nmos" => (build_mosfet(inst, false)?, place.rot, place.flip),
-        "pmos" => (build_mosfet(inst, true)?, place.rot, place.flip),
-        k => {
-            let (prims, body) = two_pin_prims(k).ok_or_else(|| format!("unknown symbol \"{k}\""))?;
-            let (a, b, third) = two_pin_order(inst)?;
-            let mut pins = vec![
-                SymPin { names: vec![a], at: [-3, 0], label: None },
-                SymPin { names: vec![b], at: [3, 0], label: None },
-            ];
-            let mut prims = prims;
-            if let Some(t) = third {
-                // A grounded case / shield: a third leg straight down.
-                prims.push(Prim::Line([0.0, body[3]], [0.0, 3.0]));
-                pins.push(SymPin { names: vec![t], at: [0, 3], label: None });
-            }
-            (Symbol { kind: k.to_string(), prims, pins, body, is_box: false, glyphs: Vec::new() }, place.rot, place.flip)
+    let def = lib.symbol_for(&inst.entity);
+    let attr = |k: &str| inst.attrs.get(k).cloned();
+    let known_shapes = || {
+        let mut names: Vec<&str> = lib.shapes.keys().map(|k| k.as_str()).collect();
+        names.sort();
+        names.join(", ")
+    };
+    // The unit this placement draws, when the part is declared in units.
+    let unit = match (def, place.symbol.as_deref(), place.unit.as_deref()) {
+        (Some(d), None, Some(u)) if !d.units.is_empty() => Some(d.units.iter().find(|x| x.label == u).ok_or_else(|| {
+            format!(
+                "{} has no unit \"{u}\"; its units are {:?}",
+                inst.entity,
+                d.units.iter().map(|x| x.label.as_str()).collect::<Vec<_>>()
+            )
+        })?),
+        (Some(d), None, None) if !d.units.is_empty() && d.bodies.is_empty() && d.sides.is_empty() => {
+            return Err(format!(
+                "{} is drawn in units {:?}; say which with \"unit\"",
+                inst.entity,
+                d.units.iter().map(|x| x.label.as_str()).collect::<Vec<_>>()
+            ))
         }
+        _ => None,
+    };
+
+    enum Pick<'a> {
+        Shape(&'a ShapeDefinition, BTreeMap<String, String>, bool),
+        Box(Option<SidePins>, bool),
+    }
+    let shape_named = |name: &str| -> Result<&ShapeDefinition, String> {
+        lib.shapes.get(name).ok_or_else(|| format!("unknown shape \"{name}\"; known shapes: {}", known_shapes()))
+    };
+    let from_body = |body: &SymbolBody| -> Result<Pick, String> {
+        // `rectangle` is the plain IC body.
+        if body.shape == "rectangle" || body.shape == "box" {
+            return Ok(Pick::Box(None, true));
+        }
+        let shape = lib.shapes.get(&body.shape).ok_or_else(|| {
+            format!(
+                "the symbol for {} names shape \"{}\", which is not defined; known shapes: {}",
+                inst.entity,
+                body.shape,
+                known_shapes()
+            )
+        })?;
+        let mut map: BTreeMap<String, String> = body.pin_map.iter().cloned().collect();
+        map.extend(place.map.clone());
+        Ok(Pick::Shape(shape, map, false))
+    };
+    let pick = if let Some(name) = place.symbol.as_deref() {
+        if name == "box" {
+            Pick::Box(def.map(|d| sides_from_def(&d.sides, inst)), true)
+        } else {
+            Pick::Shape(shape_named(name)?, place.map.clone(), true)
+        }
+    } else if let Some(u) = unit {
+        match select_body(&u.bodies, &attr) {
+            Some(body) => from_body(body)?,
+            None => Pick::Box(Some(sides_from_def(&u.sides, inst)), false),
+        }
+    } else if let Some(d) = def.filter(|d| !d.bodies.is_empty() || !d.sides.is_empty()) {
+        match select_body(&d.bodies, &attr) {
+            Some(body) => match from_body(body)? {
+                Pick::Box(_, complete) => Pick::Box(Some(sides_from_def(&d.sides, inst)), complete),
+                shape => shape,
+            },
+            None => Pick::Box(Some(sides_from_def(&d.sides, inst)), true),
+        }
+    } else {
+        match class_shape(inst) {
+            "box" => Pick::Box(None, true),
+            name => Pick::Shape(shape_named(name)?, place.map.clone(), true),
+        }
+    };
+    let (mut sym, rot, flip) = match pick {
+        Pick::Box(declared, complete) => (build_box(inst, place, declared, complete)?, 0, false),
+        Pick::Shape(shape, map, guess) => (build_shape(shape, inst, &map, guess)?, place.rot, place.flip),
     };
     let (ox, oy) = (at[0] as f64, at[1] as f64);
     let w = |p: [f64; 2]| {
@@ -423,7 +559,61 @@ pub fn build(inst: &InstView, place: &PartPlace, at: [i32; 2]) -> Result<Symbol,
     for g in &mut sym.glyphs {
         g.0 = w(g.0);
     }
+    // Label spots turn with the part but are not mirrored: the reference
+    // stays above the value whichever way the part is flipped.
+    for l in &mut sym.labels {
+        let q = xf(l.0, rot, false);
+        l.0 = [q[0] + ox, q[1] + oy];
+    }
     let (c0, c1) = (w([sym.body[0], sym.body[1]]), w([sym.body[2], sym.body[3]]));
     sym.body = [c0[0].min(c1[0]), c0[1].min(c1[1]), c0[0].max(c1[0]), c0[1].max(c1[1])];
     Ok(sym)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_shapes_load_from_the_standard_library_file() {
+        let lib = SymbolLibrary::builtin().expect("bhdl-stdlib/symbols/discrete.bhdl must parse");
+        for name in ["resistor", "capacitor", "inductor", "diode", "led", "nmos", "pmos", "npn", "pnp", "opamp"] {
+            let shape = lib.shapes.get(name).unwrap_or_else(|| panic!("shape {name} missing"));
+            assert!(shape.pins.iter().filter(|p| !p.optional).count() >= 2, "{name}");
+        }
+        // The class fallback must only ever name a shape that exists.
+        for class in ["resistor", "capacitor", "inductor", "ferrite_bead", "led", "diode", "tvs_diode", "varistor", "fuse", "crystal", "pushbutton"] {
+            let inst = InstView {
+                refdes: "X1".into(),
+                class: class.into(),
+                entity: "Unknown".into(),
+                value: String::new(),
+                parent: None,
+                hints: BTreeMap::new(),
+                attrs: BTreeMap::new(),
+                pins: BTreeMap::new(),
+            };
+            assert!(lib.shapes.contains_key(class_shape(&inst)), "class {class} names a missing shape");
+        }
+    }
+
+    #[test]
+    fn a_pin_off_the_grid_is_rejected() {
+        let err = bhdl_analyzer::parse_shape_library("shape s { pin 1 at (0.5, 0); pin 2 at (3, 0); }").unwrap_err();
+        assert!(err.contains("on the grid"), "{err}");
+    }
+
+    #[test]
+    fn a_conditional_body_wins_only_when_its_attribute_matches() {
+        let bodies = vec![
+            SymbolBody { shape: "nmos".into(), pin_map: vec![], when: None },
+            SymbolBody { shape: "pmos".into(), pin_map: vec![], when: Some(("channel".into(), "pmos".into())) },
+        ];
+        let pick = |v: &str| {
+            let v = v.to_string();
+            select_body(&bodies, &move |k: &str| (k == "channel").then(|| v.clone())).map(|b| b.shape.clone())
+        };
+        assert_eq!(pick("pmos").as_deref(), Some("pmos"));
+        assert_eq!(pick("nmos").as_deref(), Some("nmos"));
+    }
 }
