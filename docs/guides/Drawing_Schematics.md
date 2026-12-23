@@ -134,10 +134,13 @@ The rules:
 - A ferrite, inductor or fuse between two supply rails is drawn in line
   with a supply symbol at each end. A test point stands on its net's lane.
 - A two-pin connector or IC is a box, not a two-terminal symbol.
-- A decoupling capacitor is drawn in the cell of the part it belongs to:
-  the part whose name it shares (`u1_c1`, `c_gate`), the part it sits
+- A decoupling capacitor is drawn in the cell of the part it belongs to.
+  What the board says comes first: `near <part>` in a `decoupling` block
+  or a `decouple <part>` statement (the brief carries it as `decouples`).
+  Then the part whose name it shares (`u1_c1`, `c_gate`), the part it sits
   inside, the only IC on its rail, or the one regulator that makes the
-  rail (up to six). Others form a bank per rail.
+  rail. Capacitors the board declares `distributed`, and those nothing
+  places, form a bank per rail.
 - Feedback around an op-amp (an input tied to the output, or parts from
   the output back to an input) is drawn around the symbol.
 - Any other net that reaches another anchor ends in a named label.
@@ -165,10 +168,11 @@ spots:
 
 - A net that visits three or more parts in different cells is a label on
   all but one of them.
-- A decoupling capacitor is drawn with a part only when the board says
-  which: it shares the part's name, sits inside it, or the part is the only
-  IC on the rail or the one regulator that makes it. The others stand in a
-  bank per rail.
+- A decoupling capacitor on a rail several ICs share is drawn with one of
+  them only when the board says which (`near <part>`, `decouple <part>`,
+  or a shared name). Otherwise it stands in a bank for the rail: 45 of the
+  501 capacitors on these boards, besides 34 declared `distributed`.
+  `near <two-pin part>` is not followed yet.
 - Boxes are as tall as their lanes need, not as their pins need, so sheets
   have a lot of empty space.
 - Signal flow is not ordered: an input can end up on the right.

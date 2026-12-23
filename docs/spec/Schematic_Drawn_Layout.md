@@ -65,7 +65,10 @@ bhdl board.bhdl visualize --drawn out/board.svg      # also one SVG per sheet + 
 # 4. read the report, look at the sheets, repeat
 ```
 
-The brief lists every instance with its pins and nets. A part whose
+The brief lists every instance with its pins and nets. A capacitor the board placed
+for one part (`near <part>` in a `decoupling` block, or a `decouple`
+statement) carries that part as `decouples`; `hints.placement` is
+`distributed` for one the board spreads over the rail. A part whose
 library symbol is a shape (not a box) also carries `shapes`: one entry per
 drawable unit with each pin's offset from the placement point, in grid
 units, so a layout can be computed without knowing the symbol library.

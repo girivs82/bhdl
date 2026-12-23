@@ -61,6 +61,9 @@ const LANE_PART: [&str; 17] = [
     "resistor", "capacitor", "inductor", "ferrite_bead", "led", "diode", "tvs_diode", "protection", "varistor", "fuse", "crystal",
     "pushbutton", "switch", "passive", "battery", "thermistor", "",
 ];
+/// Most capacitors drawn on a regulator's own rail lane; the rest of its
+/// capacitors form a bank under it.
+const RAIL_TAIL: usize = 6;
 const SERIES_POWER: [&str; 3] = ["inductor", "ferrite_bead", "fuse"];
 
 /// Lay a board out from its brief. The brief's instances must carry their
@@ -548,7 +551,7 @@ impl<'a> Auto<'a> {
             .decaps
             .get(owner)
             .and_then(|m| m.get(net))
-            .map(|v| v.iter().filter(|c| !self.placed.contains(*c)).cloned().collect())
+            .map(|v| v.iter().filter(|c| !self.placed.contains(*c)).take(RAIL_TAIL).cloned().collect())
             .unwrap_or_default();
         for c in caps {
             self.placed.insert(c.clone());
@@ -1331,8 +1334,26 @@ impl<'a> Auto<'a> {
                     score = k;
                 }
             }
+            // What the board says outright comes first: the part the
+            // capacitor was placed for, or the largest piece of it when it
+            // is a block that expanded into several parts.
+            let told = view.instances[c].decouples.as_ref().and_then(|d| {
+                if anchors.contains(d) {
+                    return Some(d.clone());
+                }
+                let prefix = format!("{d}_");
+                anchors
+                    .iter()
+                    .filter(|a| view.instances[*a].parent.as_ref() == Some(d) || a.starts_with(&prefix))
+                    .max_by_key(|a| (self.size(a), std::cmp::Reverse((*a).clone())))
+                    .cloned()
+            });
+            // Capacitors the board spreads over a rail belong to no part.
+            if view.instances[c].hints.get("placement").map(String::as_str) == Some("distributed") {
+                continue;
+            }
             // Else the part it sits inside, else the only IC on its rail.
-            let best = best.or_else(|| {
+            let best = told.or(best).or_else(|| {
                 let parent = view.instances[c].parent.clone().filter(|p| anchors.contains(p));
                 parent.or_else(|| {
                     let rails: Vec<String> = self.two[c].iter().filter_map(|(_, n)| n.clone()).filter(|n| !self.is_gnd(n)).collect();
@@ -1361,8 +1382,7 @@ impl<'a> Auto<'a> {
                         .filter(|a| view.instances[*a].pins.iter().any(|(p, v)| v.net.as_ref() == Some(rail) && !is_input_pin(p)))
                         .collect();
                     let [maker] = makers.as_slice() else { return None };
-                    let held = self.decaps.get(*maker).and_then(|m| m.get(rail)).map(Vec::len).unwrap_or(0);
-                    if held < 6 { Some((*maker).clone()) } else { None }
+                    Some((*maker).clone())
                 })
             });
             if let Some(best) = best {
@@ -1481,7 +1501,8 @@ impl<'a> Auto<'a> {
         if !loose.is_empty() {
             let mut rest = Cell::new("rails");
             let caps_only = loose.iter().all(|c| self.inst(c).class == "capacitor");
-            rest.title = Some(if caps_only { "RAIL DECOUPLING" } else { "ACROSS THE RAILS" }.into());
+            let spread = loose.iter().all(|c| self.inst(c).hints.get("placement").map(String::as_str) == Some("distributed"));
+            rest.title = Some(if spread { "DISTRIBUTED DECOUPLING" } else if caps_only { "RAIL DECOUPLING" } else { "ACROSS THE RAILS" }.into());
             let per = ((SHEET_W - 30) / 9) as usize;
             let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for c in &loose {

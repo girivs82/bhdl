@@ -404,3 +404,33 @@ fn an_undeclared_supply_net_is_drawn_as_a_rail() {
     assert!(flags.iter().any(|f| f["net"] == "VCC_5V" && f["style"] == "pwr"), "VCC_5V should carry a supply symbol");
     assert_eq!(layout["sheets"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn a_capacitor_placed_near_a_part_is_drawn_with_that_part() {
+    let saved = std::env::temp_dir().join("bhdl_drawn_auto_decap.sch.json");
+    let brief_path = std::env::temp_dir().join("bhdl_drawn_auto_decap.brief.json");
+    let (_, ok, log) = draw_without_layout(
+        "bhdl_drawn_auto_decap",
+        "test_power_domain_scalability.bhdl",
+        &["--save-layout", saved.to_str().unwrap(), "--brief", brief_path.to_str().unwrap()],
+    );
+    assert!(ok, "{log}");
+    let brief: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&brief_path).unwrap()).unwrap();
+    // `near reg: 10µF @ 1, 1µF @ 2;` — the board says whose they are.
+    assert_eq!(brief["instances"]["C_DECOUP_1"]["decouples"], "reg");
+    assert_eq!(brief["instances"]["C_DECOUP_30"]["hints"]["placement"], "distributed");
+    let layout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    let sheet = layout["sheets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["parts"].as_array().map(|p| p.iter().any(|p| p["inst"] == "C_DECOUP_1")).unwrap_or(false))
+        .expect("the sheet with C_DECOUP_1");
+    let rect_of = |title: &str| {
+        sheet["boxes"].as_array().unwrap().iter().find(|b| b["title"].as_str().unwrap().contains(title)).map(|b| b["rect"].clone())
+    };
+    // It hangs on the regulator's own output, by reference to its pin.
+    let cap = sheet["parts"].as_array().unwrap().iter().find(|p| p["inst"] == "C_DECOUP_1").unwrap();
+    assert!(cap["at"].as_str().map(|at| at.starts_with("reg_u.")).unwrap_or(false), "C_DECOUP_1 at {}", cap["at"]);
+    assert!(rect_of("DISTRIBUTED DECOUPLING").is_some(), "distributed capacitors keep a bank of their own");
+}

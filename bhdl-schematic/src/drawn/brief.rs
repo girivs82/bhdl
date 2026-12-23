@@ -26,6 +26,11 @@ pub struct InstView {
     /// Design-block parent, when this part was minted by an expansion.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// For a decoupling capacitor the board placed for one part
+    /// (`near <part>` in a `decoupling` block, or a `decouple` statement):
+    /// that part, as the board names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decouples: Option<String>,
     /// FET channel etc. — attributes that pick a symbol variant.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hints: BTreeMap<String, String>,
@@ -69,6 +74,34 @@ pub struct NetInfo {
     pub port: bool,
     /// `instance.pin` for every pin on the net.
     pub pins: Vec<String>,
+}
+
+/// The part a capacitor was placed for: `placement = "near <part>[.<pin>]"`
+/// from a `decoupling` block, or `decap_origin = "decouple <part>.<domain>"`.
+fn decoupled_part(attrs: &impl AttrLookup) -> Option<String> {
+    let target = attrs
+        .attr("placement")
+        .and_then(|p| p.strip_prefix("near "))
+        .or_else(|| attrs.attr("decap_origin").and_then(|p| p.strip_prefix("decouple ")))?;
+    let target = target.trim().strip_prefix("each ").unwrap_or(target.trim());
+    let part = target.split(['.', '[']).next().unwrap_or("").trim();
+    (!part.is_empty()).then(|| part.to_string())
+}
+
+trait AttrLookup {
+    fn attr(&self, key: &str) -> Option<&str>;
+}
+
+impl<S: std::hash::BuildHasher> AttrLookup for std::collections::HashMap<String, String, S> {
+    fn attr(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+}
+
+impl AttrLookup for BTreeMap<String, String> {
+    fn attr(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
 }
 
 /// Build the view. Phantom instances (a definition standing in for itself)
@@ -132,7 +165,7 @@ pub fn net_view(netlist: &Netlist, board: &str) -> NetView {
             continue;
         }
         let mut hints = BTreeMap::new();
-        for key in ["channel", "transistor_type", "color", "part_no", "symbol_variant"] {
+        for key in ["channel", "transistor_type", "color", "part_no", "symbol_variant", "placement"] {
             if let Some(v) = inst.attributes.get(key) {
                 hints.insert(key.to_string(), v.clone());
             }
@@ -145,6 +178,7 @@ pub fn net_view(netlist: &Netlist, board: &str) -> NetView {
                 entity: module.map(|m| m.name.clone()).unwrap_or_default(),
                 value: crate::v4::svg::value_of(netlist, &inst.name),
                 parent: inst.attributes.get("expansion_parent").cloned(),
+                decouples: decoupled_part(&inst.attributes),
                 hints,
                 attrs: inst.attributes.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 pins,
