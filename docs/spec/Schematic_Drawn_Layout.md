@@ -1,7 +1,9 @@
 # Drawn Schematics — Authored Layout, Machine-Verified
 
-> **Status:** prototype. One board (`arduino_uno_r3`) is drawn this way.
-> V4 (`Schematic_V4.md`) remains the default `visualize` output.
+> **Status:** the default `visualize` output. A board with a layout file is
+> drawn from it; any other board is laid out automatically. `--v4` writes
+> the previous generator's document (`Schematic_V4.md`), which is also what
+> `visualize` falls back to when a drawing does not match the netlist.
 
 ## 1. Why
 
@@ -58,7 +60,8 @@ wire. Wire crossings are counted.
 bhdl board.bhdl visualize --brief brief.json
 # 2. write / edit board.bhdl.sch.json
 # 3. prove and render
-bhdl board.bhdl visualize --drawn out/board.svg      # one SVG per sheet + out/board.html
+bhdl board.bhdl visualize -o board.html              # all sheets in one document
+bhdl board.bhdl visualize --drawn out/board.svg      # also one SVG per sheet + out/board.html
 # 4. read the report, look at the sheets, repeat
 ```
 

@@ -90,8 +90,14 @@ Each script reproduces the checked-in layout byte for byte.
 ## A first draft without anyone drawing
 
 ```sh
-bhdl board.bhdl visualize --drawn out/board.svg
+bhdl board.bhdl visualize -o board.html
 ```
+
+`visualize` writes the drawn sheets as its document. `--drawn out/board.svg`
+also writes one SVG per sheet. If the drawing does not match the netlist,
+plain `visualize` says so and writes the previous generator's document
+instead (`--v4` asks for that document directly); with `--drawn`,
+`--layout`, `--auto-layout` or `--save-layout` it is an error.
 
 A board that has no `<board>.bhdl.sch.json` is laid out automatically:
 fixed drawing rules, no model and no hand work
@@ -139,10 +145,33 @@ It has been run over all 116 boards in `tests/circuits/realistic`: the 113
 that compile all verify.
 
 The result verifies and reads correctly pin by pin, but it does not show
-the board's structure as well as a drawn layout does: links between two
-large ICs and nets that visit three or more parts are labels, and the
-overview is a bus diagram, not a signal-flow drawing. Use it as a
-starting point or a fallback, not as the finished drawing.
+the board's structure as well as a drawn layout does. Known weak spots,
+from a survey of the 114 boards in `tests/circuits/realistic` that compile
+(47% of their nets come out fully wired; the rest carry a label or a
+supply symbol somewhere):
+
+- Small boards are split up. A board of a dozen parts can get an overview
+  and a sheet holding one part; 28 of the 104 boards with 25 parts or fewer
+  get more than one sheet.
+- Two large ICs that talk to each other are joined by labels, even when
+  they are the only two parts on the board.
+- A net that visits three or more parts is a label on all but one of them,
+  so chains such as a 555's timing resistors or an LED and its series
+  resistor are cut in two.
+- A supply net the board does not declare as power is treated as a signal:
+  its capacitors, pull-ups and LEDs line up along one long lane.
+- Every two-pin part without a shape of its own is drawn as a resistor
+  (ferrites, two-pin connectors); test points sit apart from their nets;
+  a load resistor across a rail is filed under decoupling.
+- Boxes are as tall as their lanes need, not as their pins need, and
+  connectors sit at the far end of long lanes, so sheets have a lot of
+  empty space.
+- Signal flow is not ordered: an input can end up on the right.
+- The overview is a bus diagram, not a signal-flow drawing, and is where
+  the wire crossings are.
+- Potentiometer networks (tone stacks) come out as one long chain.
+
+Use it as a starting point or a fallback, not as the finished drawing.
 
 ## When the board changes
 

@@ -306,3 +306,71 @@ fn the_automatic_layout_can_be_saved_and_drawn_again_as_a_layout_file() {
     assert!(!log.contains("automatically"), "{log}");
     assert!(log.contains("connectivity VERIFIED against netlist — 18/18 parts"), "{log}");
 }
+
+/// Stage a board alone in a temp dir and run plain `visualize -o view.html`.
+fn visualize(name: &str, board_file: &str, sidecar: Option<&str>, extra: &[&str]) -> (PathBuf, bool, String) {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let board = dir.join(board_file);
+    std::fs::copy(root.join("tests/circuits/realistic").join(board_file), &board).unwrap();
+    if let Some(text) = sidecar {
+        std::fs::write(dir.join(format!("{board_file}.sch.json")), text).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_bhdl-cli"))
+        .current_dir(&root)
+        .env_remove("BHDL_LIB_PATH")
+        .arg(&board)
+        .args(["visualize", "-o"])
+        .arg(dir.join("view.html"))
+        .args(extra)
+        .output()
+        .expect("spawn bhdl-cli");
+    let log = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    (dir, out.status.success(), log)
+}
+
+#[test]
+fn visualize_writes_the_drawn_sheets_by_default() {
+    let (dir, ok, log) = visualize("bhdl_drawn_default", "precision_opamp_circuit.bhdl", None, &[]);
+    assert!(ok, "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist — 18/18 parts"), "{log}");
+    assert!(log.contains("drawn sheets, verified against the netlist"), "{log}");
+    let html = std::fs::read_to_string(dir.join("view.html")).unwrap();
+    assert!(html.contains("wiring verified against netlist"));
+}
+
+#[test]
+fn visualize_v4_writes_the_previous_document() {
+    let (dir, ok, log) = visualize("bhdl_drawn_v4", "precision_opamp_circuit.bhdl", None, &["--v4"]);
+    assert!(ok, "{log}");
+    assert!(log.contains("V4 schematic document generated"), "{log}");
+    assert!(!log.contains("drawn schematic:"), "--v4 should not draw: {log}");
+    let html = std::fs::read_to_string(dir.join("view.html")).unwrap();
+    assert!(!html.contains("wiring verified against netlist"));
+}
+
+#[test]
+fn a_layout_file_that_no_longer_matches_falls_back_to_the_previous_document() {
+    // A layout with its wires removed: every net is left open.
+    let saved = std::env::temp_dir().join("bhdl_drawn_stale_saved.sch.json");
+    let (_, ok, log) = visualize("bhdl_drawn_stale_src", "precision_opamp_circuit.bhdl", None, &["--save-layout", saved.to_str().unwrap()]);
+    assert!(ok, "{log}");
+    let mut layout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    for sheet in layout["sheets"].as_array_mut().unwrap() {
+        sheet["wires"] = serde_json::json!([]);
+    }
+    let stale = serde_json::to_string(&layout).unwrap();
+
+    let (dir, ok, log) = visualize("bhdl_drawn_stale", "precision_opamp_circuit.bhdl", Some(&stale), &[]);
+    assert!(ok, "the default document must still be written: {log}");
+    assert!(log.contains("does not match the netlist"), "{log}");
+    assert!(log.contains("writing the V4 document instead"), "{log}");
+    assert!(log.contains("V4 schematic document generated"), "{log}");
+    assert!(dir.join("view.html").exists());
+
+    // Asked for by name, the same layout is a failure.
+    let (_, ok, log) = visualize("bhdl_drawn_stale_named", "precision_opamp_circuit.bhdl", Some(&stale), &["--layout", dir.join("precision_opamp_circuit.bhdl.sch.json").to_str().unwrap()]);
+    assert!(!ok, "{log}");
+}
