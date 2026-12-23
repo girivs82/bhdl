@@ -1,0 +1,278 @@
+{
+  "version": 1,
+  "net_names": {
+    "V12": "+12V",
+    "auto_osc_OUT": "REFCLK",
+    "auto_fpga_DBG_A": "DBG_A",
+    "auto_fpga_DBG_B": "DBG_B",
+    "auto_fpga_dbg_TX": "DBG_TX",
+    "auto_hdr_TX": "DBG_RX",
+    "auto_fpga_PGOOD_IN": "PGOOD",
+    "auto_u_v_prot_FLT": "FLT_N",
+    "auto_mon_top_2": "V18_MON",
+    "auto_seqr_u_v18_2": "EN_V18",
+    "auto_seqr_u_v12q_2": "EN_V12Q",
+    "auto_seq_vtt_r_2": "EN_VTT"
+  },
+  "templates": {
+    "decap_tap": {"parts": [{"inst": "$c", "at": [0, 6], "rot": 90}], "wires": [[[0, 0], "$c.1"]], "flags": [{"at": "$c.2", "len": 1}]},
+    "decap_pwr": {"parts": [{"inst": "$c", "at": [0, 3], "rot": 90}], "flags": [{"at": "$c.1", "len": 1}, {"at": "$c.2", "len": 1}]},
+    "buck": {"parts": [{"inst": "$u", "at": [0, 0], "symbol": "box", "w": 12, "pins": {"left": ["VIN", "", "", "", "EN"], "right": ["SW", "", "", "", "FB"], "top": ["BOOT"], "bottom": ["GND"]}}, {"inst": "$cin", "at": [-20, 6], "rot": 90}, {"inst": "$cb", "at": [20, -1], "rot": 90, "label": "left"}, {"inst": "$l", "at": [30, 2]}, {"inst": "$rt", "at": [42, 6], "rot": 90}, {"inst": "$rb", "at": [42, 14], "rot": 90}, {"inst": "$co", "at": [52, 6], "rot": 90}], "wires": [[[-28, 2], [-20, 2], [-10, 2], "$u.VIN"], [[-20, 2], "$cin.1"], ["$u.BOOT", "dy=-2", "$cb.1"], ["$u.SW", "$cb.2", "$l.1"], ["$l.2", [42, 2], [52, 2], [58, 2]], [[42, 2], "$rt.1"], ["$rt.2", [42, 10], "$rb.1"], ["$u.FB", [42, 10]], [[52, 2], "$co.1"]], "flags": [{"at": "$u.GND", "len": 1}, {"at": "$cin.2", "len": 1}, {"at": "$rb.2", "len": 1}, {"at": "$co.2", "len": 1}, {"at": [-28, 2], "net": "V_PROT", "len": 3}, {"at": [58, 2], "net": "$out", "len": 3}]},
+    "en_rc": {"parts": [{"inst": "$r", "at": [-10, 6], "rot": 90}, {"inst": "$c", "at": [-10, 14], "rot": 90, "label": "left"}], "wires": [[[-10, 2], "$r.1"], ["$r.2", [-10, 10], "$c.1"], ["$u.EN", [-10, 10]]], "flags": [{"at": "$c.2", "len": 1}]}
+  },
+  "sheets": [
+    {
+      "name": "Overview",
+      "size": [150, 84],
+      "blocks": [
+        {"sheet": "Input protection", "at": [14, 30], "w": 18, "pins": {"right": ["V_PROT", "auto_u_v_prot_FLT"]}},
+        {"sheet": "Bias rails", "at": [60, 16], "w": 14, "pins": {"left": ["V_PROT"], "right": ["V18", "V12Q", "VPP", "VTT"]}},
+        {"sheet": "Core rail", "at": [60, 50], "w": 14, "pins": {"left": ["V_PROT"], "right": ["VCCINT"]}},
+        {"sheet": "FPGA, DDR4 and debug", "at": [112, 26], "w": 26, "pins": {"left": ["V18", "V12Q", "VPP", "VTT", "", "VCCINT", "", "auto_u_v_prot_FLT"]}}
+      ],
+      "wires": [
+        ["Input protection.V_PROT", "x=46", "Bias rails.V_PROT"],
+        [[46, 32], "y=52", "Core rail.V_PROT"],
+        ["Bias rails.V18", "x=102", "^FPGA, DDR4 and debug.V18"],
+        ["Bias rails.V12Q", "x=98", "^FPGA, DDR4 and debug.V12Q"],
+        ["Bias rails.VPP", "x=94", "^FPGA, DDR4 and debug.VPP"],
+        ["Bias rails.VTT", "x=90", "^FPGA, DDR4 and debug.VTT"],
+        ["Core rail.VCCINT", "x=84", "^FPGA, DDR4 and debug.VCCINT"],
+        ["Input protection.auto_u_v_prot_FLT", "dx=4", "y=72", "x=104", "^FPGA, DDR4 and debug.auto_u_v_prot_FLT"]
+      ]
+    },
+    {
+      "name": "Input protection",
+      "size": [212, 106],
+      "boxes": [
+        {"title": "12 V INPUT · eFUSE · UV/OV WINDOW", "rect": [8, 20, 128, 66]},
+        {"title": "PROTECTED-RAIL BULK CAPACITANCE", "rect": [8, 70, 204, 96]}
+      ],
+      "parts": [
+        {"inst": "u_v_prot_u", "at": [60, 30], "symbol": "box", "w": 14, "pins": {"left": ["IN", "", "", "", "UVLO", "", "", "", "OVP"], "right": ["OUT", "", "", "", "", "", "FLT", "", "ILIM"], "bottom": ["GND"]}, "label": "above"},
+        {"inst": "u_v_prot_R_str_top", "at": [40, 36], "rot": 90},
+        {"inst": "u_v_prot_R_str_mid", "at": [40, 44], "rot": 90},
+        {"inst": "u_v_prot_R_str_bot", "at": [40, 52], "rot": 90},
+        {"inst": "u_v_prot_R_ilim", "at": [84, 52], "rot": 90},
+        {"inst": "pullreq_up_auto_u_v_prot_flt", "at": [94, 40], "rot": 270}
+      ],
+      "uses": [
+        {"template": "decap_tap", "at": [108, 32], "args": {"c": "u_v_prot_C_out"}},
+        {"template": "decap_tap", "at": [24, 78], "args": {"c": "seqbulk_v_prot_1"}},
+        {"template": "decap_tap", "at": [34, 78], "args": {"c": "seqbulk_v_prot_2"}},
+        {"template": "decap_tap", "at": [44, 78], "args": {"c": "seqbulk_v_prot_3"}},
+        {"template": "decap_tap", "at": [54, 78], "args": {"c": "seqbulk_v_prot_4"}},
+        {"template": "decap_tap", "at": [64, 78], "args": {"c": "seqbulk_v_prot_5"}},
+        {"template": "decap_tap", "at": [74, 78], "args": {"c": "seqbulk_v_prot_6"}},
+        {"template": "decap_tap", "at": [84, 78], "args": {"c": "seqbulk_v_prot_7"}},
+        {"template": "decap_tap", "at": [94, 78], "args": {"c": "seqbulk_v_prot_8"}},
+        {"template": "decap_tap", "at": [104, 78], "args": {"c": "seqbulk_v_prot_9"}},
+        {"template": "decap_tap", "at": [114, 78], "args": {"c": "seqbulk_v_prot_10"}},
+        {"template": "decap_tap", "at": [124, 78], "args": {"c": "seqbulk_v_prot_11"}},
+        {"template": "decap_tap", "at": [134, 78], "args": {"c": "seqbulk_v_prot_12"}},
+        {"template": "decap_tap", "at": [144, 78], "args": {"c": "seqbulk_v_prot_13"}},
+        {"template": "decap_tap", "at": [154, 78], "args": {"c": "seqbulk_v_prot_14"}},
+        {"template": "decap_tap", "at": [164, 78], "args": {"c": "seqbulk_v_prot_15"}},
+        {"template": "decap_tap", "at": [174, 78], "args": {"c": "seqbulk_v_prot_16"}},
+        {"template": "decap_tap", "at": [184, 78], "args": {"c": "seqbulk_v_prot_17"}}
+      ],
+      "wires": [
+        [[24, 32], [40, 32], "u_v_prot_u.IN"],
+        [[40, 32], "u_v_prot_R_str_top.1"],
+        ["u_v_prot_R_str_top.2", [40, 40], "u_v_prot_R_str_mid.1"],
+        ["u_v_prot_u.UVLO", [40, 40]],
+        ["u_v_prot_R_str_mid.2", [40, 48], "u_v_prot_R_str_bot.1"],
+        ["u_v_prot_u.OVP", [40, 48]],
+        ["u_v_prot_u.ILIM", [84, 48], "u_v_prot_R_ilim.1"],
+        ["u_v_prot_u.FLT", [94, 44], [104, 44]],
+        ["pullreq_up_auto_u_v_prot_flt.1", [94, 44]],
+        ["u_v_prot_u.OUT", [108, 32], [118, 32]],
+        [[16, 78], [24, 78], [34, 78], [44, 78], [54, 78], [64, 78], [74, 78], [84, 78], [94, 78], [104, 78], [114, 78], [124, 78], [134, 78], [144, 78], [154, 78], [164, 78], [174, 78], [184, 78]]
+      ],
+      "flags": [
+        {"at": [24, 32], "net": "V12", "dir": "left", "len": 4, "style": "port"},
+        {"at": "u_v_prot_R_str_bot.2", "len": 1},
+        {"at": "u_v_prot_u.GND", "len": 1},
+        {"at": "u_v_prot_R_ilim.2", "len": 1},
+        {"at": "pullreq_up_auto_u_v_prot_flt.2", "len": 1},
+        {"at": [104, 44], "net": "auto_u_v_prot_FLT", "dir": "right", "len": 3, "style": "port"},
+        {"at": [118, 32], "net": "V_PROT", "len": 3},
+        {"at": [16, 78], "net": "V_PROT", "len": 3}
+      ]
+    },
+    {
+      "name": "Bias rails",
+      "size": [208, 102],
+      "boxes": [
+        {"title": "1.8 V AUX · TPS54302", "rect": [6, 14, 102, 50]},
+        {"title": "2.5 V VPP · TPS54302", "rect": [106, 14, 202, 50]},
+        {"title": "0.6 V VTT · TPS54302", "rect": [6, 54, 102, 90]},
+        {"title": "1.2 V VDDQ · TPS54560", "rect": [106, 54, 202, 94]}
+      ],
+      "parts": [
+        {"inst": "u_v12q_u", "at": [144, 64], "symbol": "box", "w": 12, "pins": {"left": ["VIN", "", "", "", "EN", "", "RT"], "right": ["SW", "", "", "", "", "", "FB"], "top": ["BOOT"], "bottom": ["GND"]}},
+        {"inst": "u_v12q_C_in", "at": [114, 70], "rot": 90},
+        {"inst": "seqr_u_v12q", "at": [126, 74]},
+        {"inst": "seqc_u_v12q", "at": [134, 78], "rot": 90, "label": "left"},
+        {"inst": "u_v12q_R_rt", "at": [140, 83], "rot": 90},
+        {"inst": "u_v12q_C_boot", "at": [162, 63], "rot": 90, "label": "left"},
+        {"inst": "u_v12q_D_catch", "at": [168, 70], "rot": 270},
+        {"inst": "u_v12q_L_out", "at": [178, 66]},
+        {"inst": "u_v12q_R_top", "at": [188, 71], "rot": 90},
+        {"inst": "u_v12q_R_bot", "at": [188, 82], "rot": 90},
+        {"inst": "u_v12q_C_out", "at": [196, 70], "rot": 90}
+      ],
+      "uses": [
+        {"template": "buck", "at": [40, 24], "args": {"u": "u_v18_u", "cin": "u_v18_C_in", "cb": "u_v18_C_boot", "l": "u_v18_L_out", "rt": "u_v18_R_top", "rb": "u_v18_R_bot", "co": "u_v18_C_out", "out": "V18"}},
+        {"template": "buck", "at": [140, 24], "args": {"u": "u_vpp_u", "cin": "u_vpp_C_in", "cb": "u_vpp_C_boot", "l": "u_vpp_L_out", "rt": "u_vpp_R_top", "rb": "u_vpp_R_bot", "co": "u_vpp_C_out", "out": "VPP"}},
+        {"template": "buck", "at": [40, 64], "args": {"u": "u_vtt_u", "cin": "u_vtt_C_in", "cb": "u_vtt_C_boot", "l": "u_vtt_L_out", "rt": "u_vtt_R_top", "rb": "u_vtt_R_bot", "co": "u_vtt_C_out", "out": "VTT"}},
+        {"template": "en_rc", "at": [40, 24], "args": {"u": "u_v18_u", "r": "seqr_u_v18", "c": "seqc_u_v18"}},
+        {"template": "en_rc", "at": [40, 64], "args": {"u": "u_vtt_u", "r": "seq_vtt_r", "c": "seq_vtt_c"}}
+      ],
+      "wires": [
+        ["u_vpp_u.EN", [130, 34], [130, 26]],
+        [[108, 66], [114, 66], "u_v12q_u.VIN"],
+        [[114, 66], "u_v12q_C_in.1"],
+        ["seqr_u_v12q.2", [134, 74], "u_v12q_u.EN"],
+        [[134, 74], "seqc_u_v12q.1"],
+        ["u_v12q_u.RT", "dx=-2", "u_v12q_R_rt.1"],
+        ["u_v12q_u.BOOT", "dy=-2", "u_v12q_C_boot.1"],
+        ["u_v12q_u.SW", "u_v12q_C_boot.2", [168, 66], "u_v12q_L_out.1"],
+        [[168, 66], "u_v12q_D_catch.K"],
+        ["u_v12q_L_out.2", [188, 66], [196, 66], [200, 66]],
+        [[188, 66], "u_v12q_R_top.1"],
+        ["u_v12q_R_top.2", [188, 78], "u_v12q_R_bot.1"],
+        ["u_v12q_u.FB", [188, 78]],
+        [[196, 66], "u_v12q_C_out.1"]
+      ],
+      "flags": [
+        {"at": "u_v12q_C_in.2", "len": 1},
+        {"at": [108, 66], "net": "V_PROT", "len": 3},
+        {"at": "seqc_u_v12q.2", "len": 1},
+        {"at": "seqr_u_v12q.1", "dir": "left", "len": 2, "style": "label"},
+        {"at": "u_v12q_R_rt.2", "len": 1},
+        {"at": "u_v12q_D_catch.A", "len": 1},
+        {"at": "u_v12q_R_bot.2", "len": 1},
+        {"at": "u_v12q_C_out.2", "len": 1},
+        {"at": "u_v12q_u.GND", "len": 1},
+        {"at": [200, 66], "net": "V12Q", "len": 3}
+      ]
+    },
+    {
+      "name": "Core rail",
+      "size": [180, 84],
+      "boxes": [
+        {"title": "0.85 V VCCINT · SYNCHRONOUS BUCK CONTROLLER", "rect": [8, 16, 172, 74]}
+      ],
+      "parts": [
+        {"inst": "u_vccint", "at": [50, 30], "symbol": "box", "w": 14, "pins": {"left": ["VIN", "", "EN", "", "VCC", "", "COMP"], "right": ["HO", "HB", "", "", "SW", "", "LO", "", "FB", "", "VOUT"], "bottom": ["GND"]}, "label": "above"},
+        {"inst": "u_vccint_C_vcc_cap", "at": [42, 44], "rot": 90, "label": "left"},
+        {"inst": "u_vccint_C_hb", "at": [72, 37], "rot": 90},
+        {"inst": "u_vccint_M_hs", "at": [92, 32]},
+        {"inst": "u_vccint_M_ls", "at": [92, 48]},
+        {"inst": "u_vccint_L_out", "at": [104, 40]},
+        {"inst": "u_vccint_R_top", "at": [116, 44], "rot": 90},
+        {"inst": "u_vccint_R_bot", "at": [116, 52], "rot": 90}
+      ],
+      "uses": [
+        {"template": "decap_tap", "at": [32, 32], "args": {"c": "u_vccint_C_in"}},
+        {"template": "decap_tap", "at": [128, 40], "args": {"c": "u_vccint_C_out"}},
+        {"template": "decap_tap", "at": [138, 40], "args": {"c": "seqbulk_vccint_1"}},
+        {"template": "decap_tap", "at": [148, 40], "args": {"c": "seqbulk_vccint_2"}}
+      ],
+      "wires": [
+        [[24, 32], [32, 32], "u_vccint.VIN"],
+        ["u_vccint.VCC", [42, 40], "u_vccint_C_vcc_cap.1"],
+        ["u_vccint.HB", "u_vccint_C_hb.1"],
+        ["u_vccint.HO", "u_vccint_M_hs.G"],
+        ["u_vccint.LO", [82, 44], [82, 48], "u_vccint_M_ls.G"],
+        ["u_vccint.SW", "u_vccint_C_hb.2", [92, 40], "u_vccint_L_out.1"],
+        ["u_vccint_M_hs.S", [92, 40], "u_vccint_M_ls.D"],
+        ["u_vccint_L_out.2", [116, 40], [128, 40], [138, 40], [148, 40], [156, 40]],
+        [[116, 40], "u_vccint_R_top.1"],
+        ["u_vccint_R_top.2", [116, 48], "u_vccint_R_bot.1"],
+        ["u_vccint.FB", [72, 48], [72, 62], [112, 62], [112, 48], [116, 48]],
+        ["u_vccint.VOUT", [68, 52], [68, 66], [162, 66], [162, 40], [156, 40]]
+      ],
+      "flags": [
+        {"at": [24, 32], "net": "V_PROT", "len": 3},
+        {"at": "u_vccint_C_vcc_cap.2", "len": 1},
+        {"at": "u_vccint.GND", "len": 1},
+        {"at": "u_vccint_M_hs.D", "len": 2},
+        {"at": "u_vccint_M_ls.S", "len": 1},
+        {"at": "u_vccint_R_bot.2", "len": 1},
+        {"at": [156, 40], "net": "VCCINT", "len": 3}
+      ]
+    },
+    {
+      "name": "FPGA, DDR4 and debug",
+      "size": [214, 118],
+      "boxes": [
+        {"title": "FPGA · REFERENCE CLOCK · DEBUG HEADER", "rect": [8, 18, 150, 68]},
+        {"title": "DDR4", "rect": [8, 72, 112, 108]},
+        {"title": "1.8 V MONITOR", "rect": [116, 72, 150, 108]},
+        {"title": "BULK DECOUPLING", "rect": [154, 18, 206, 108]}
+      ],
+      "parts": [
+        {"inst": "osc", "at": [18, 36], "symbol": "box", "w": 8, "pins": {"right": ["OUT"], "bottom": ["GND"]}, "label": "above"},
+        {"inst": "fpga", "at": [62, 36], "symbol": "box", "w": 24, "pins": {"left": ["REFCLK"], "right": ["DBG_A", "DBG_B", "", "DBG_C", "DBG_D", "", "PGOOD_IN"], "top": ["VCCINT", "", "", "VCCAUX", "", "", "VCCO"], "bottom": ["GND"]}},
+        {"inst": "hdr", "at": [134, 36], "symbol": "box", "w": 10, "pins": {"left": ["SB0", "SB1", "", "RX", "TX", "", "PG", "", "FLT_N", "GND"]}, "label": "above"},
+        {"inst": "pullcfg_fpga_dbg_a", "at": [100, 32], "rot": 270},
+        {"inst": "pullcfg_fpga_dbg_b", "at": [112, 32], "rot": 270},
+        {"inst": "pullcfg_fpga_pgood_in", "at": [100, 56], "rot": 90},
+        {"inst": "pullreq_down_auto_fpga_pgood_in", "at": [112, 56], "rot": 90},
+        {"inst": "dram", "at": [62, 80], "symbol": "box", "w": 24, "pins": {"left": ["", "CK", "", ""], "top": ["VDD", "", "VPP", "", "VTT"], "bottom": ["GND"]}},
+        {"inst": "bleed_vtt", "at": [100, 90], "rot": 90},
+        {"inst": "mon_top", "at": [130, 86], "rot": 90},
+        {"inst": "mon_bot", "at": [130, 94], "rot": 90}
+      ],
+      "uses": [
+        {"template": "decap_tap", "at": [38, 38], "args": {"c": "C_ck"}},
+        {"template": "decap_pwr", "at": [166, 30], "args": {"c": "fpga_CORE_dec1"}},
+        {"template": "decap_pwr", "at": [186, 30], "args": {"c": "fpga_CORE_dec2"}},
+        {"template": "decap_pwr", "at": [166, 58], "args": {"c": "seqbulk_v18_1"}},
+        {"template": "decap_pwr", "at": [186, 58], "args": {"c": "seqbulk_v18_2"}},
+        {"template": "decap_pwr", "at": [166, 86], "args": {"c": "seqbulk_v12q_1"}},
+        {"template": "decap_pwr", "at": [186, 86], "args": {"c": "seqbulk_v12q_2"}}
+      ],
+      "wires": [
+        ["osc.OUT", [38, 38], [48, 38], "fpga.REFCLK"],
+        [[48, 38], [48, 84], "dram.CK"],
+        ["fpga.DBG_A", "hdr.SB0"],
+        ["fpga.DBG_B", "hdr.SB1"],
+        ["fpga.DBG_C", "hdr.RX"],
+        ["fpga.DBG_D", "hdr.TX"],
+        ["fpga.PGOOD_IN", "hdr.PG"],
+        ["pullcfg_fpga_dbg_a.1", [100, 38]],
+        ["pullcfg_fpga_dbg_b.1", [112, 40]],
+        [[100, 50], "pullcfg_fpga_pgood_in.1"],
+        [[112, 50], "pullreq_down_auto_fpga_pgood_in.1"],
+        ["hdr.GND", [130, 56], [130, 58]],
+        ["mon_top.2", [130, 90], "mon_bot.1"]
+      ],
+      "flags": [
+        {"at": "osc.GND", "len": 1},
+        {"at": [44, 38], "net": "auto_osc_OUT", "dir": "up", "style": "label"},
+        {"at": "fpga.VCCINT", "len": 2},
+        {"at": "fpga.VCCAUX", "len": 2},
+        {"at": "fpga.VCCO", "len": 2},
+        {"at": "fpga.GND", "len": 1},
+        {"at": "pullcfg_fpga_dbg_a.2", "len": 1},
+        {"at": "pullcfg_fpga_dbg_b.2", "len": 1},
+        {"at": "pullcfg_fpga_pgood_in.2", "len": 1},
+        {"at": "pullreq_down_auto_fpga_pgood_in.2", "len": 1},
+        {"at": "hdr.FLT_N", "dir": "left", "len": 4, "style": "port"},
+        {"at": [130, 58], "len": 1, "net": "GND"},
+        {"at": "dram.VDD", "len": 2},
+        {"at": "dram.VPP", "len": 2},
+        {"at": "dram.VTT", "len": 2},
+        {"at": "dram.GND", "len": 1},
+        {"at": "bleed_vtt.1", "len": 2},
+        {"at": "bleed_vtt.2", "len": 1},
+        {"at": "mon_top.1", "len": 2},
+        {"at": "mon_bot.2", "len": 1},
+        {"at": [130, 90], "net": "auto_mon_top_2", "dir": "right", "len": 3, "style": "label"}
+      ]
+    }
+  ]
+}
