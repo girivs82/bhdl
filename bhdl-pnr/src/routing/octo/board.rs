@@ -185,6 +185,12 @@ pub struct Zone {
     /// Default pad connection: 0 none, 1 thermal spokes, 2 solid, 3 spokes for through-hole pads only.
     pub connect: u8,
     pub priority: i64,
+    /// Fill polygons stored with the zone in the file.
+    pub fills: Vec<Vec<Pt>>,
+    /// When set, fill copper can exist only inside `fills`: the writer of
+    /// the file shapes its pours itself (regions, voids, thermal rings), and
+    /// the outline alone would promise copper that is never shipped.
+    pub fill_is_mask: bool,
 }
 
 impl Zone {

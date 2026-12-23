@@ -15678,14 +15678,32 @@ fn plane_drop_iteration(
         let mut vi = 0;
         while vi < r.vias.len() {
             let v = &r.vias[vi];
-            let swallowed = output::kicad::plane_swallows(
-                board,
-                &holes,
-                v.x,
-                v.y,
-                via_r,
-                board.nets[i].plane_region,
-            );
+            // A via that joins this net's own tracks on two layers is
+            // ordinary routing (the octo backend routes pour nets with
+            // tracks), not a drop: it does not need plane contact, and
+            // removing it would leave both tracks dangling. A drop has
+            // track on one layer only.
+            let mut track_layers: Vec<usize> = r
+                .segments
+                .iter()
+                .filter(|sg| {
+                    [sg.start, sg.end]
+                        .iter()
+                        .any(|e| (e.0 - v.x).hypot(e.1 - v.y) < 0.01)
+                })
+                .map(|sg| sg.layer)
+                .collect();
+            track_layers.sort_unstable();
+            track_layers.dedup();
+            let swallowed = track_layers.len() < 2
+                && output::kicad::plane_swallows(
+                    board,
+                    &holes,
+                    v.x,
+                    v.y,
+                    via_r,
+                    board.nets[i].plane_region,
+                );
             if swallowed {
                 banned.push((v.x, v.y));
                 log::warn!(

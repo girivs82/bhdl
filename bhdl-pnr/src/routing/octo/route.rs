@@ -774,7 +774,6 @@ impl<'a> Router<'a> {
         // Every grid node of the tree so far, as a start set for searches
         // that run from the tree toward a compact group.
         let mut tree_nodes: Vec<(Node, u32)> = Vec::new();
-        let mut has_island = false;
         let mut anchors: HashMap<Node, Pt> = HashMap::new();
         let mut tree_pts: Vec<Pt> = Vec::new();
         let mut tbox = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
@@ -788,22 +787,11 @@ impl<'a> Router<'a> {
             for gi in pending.drain(..) {
                 done[gi] = true;
                 joined += 1;
-                // Fill copper of the group is as good a destination as its pads.
-                for &ii in &groups[gi].islands {
-                    let isl = &self.sim.islands[ii as usize];
-                    let (bx0, by0, bx1, by1) = isl.bbox;
-                    let l = isl.layer as usize;
-                    for y in by0..=by1 {
-                        for x in bx0..=bx1 {
-                            let c = self.cell(x, y);
-                            if self.sim.island_at[l][c] == ii + 1 {
-                                self.tmark[l][c] = te;
-                            }
-                        }
-                    }
-                    has_island = true;
-                    tbox = (tbox.0.min(bx0), tbox.1.min(by0), tbox.2.max(bx1), tbox.3.max(by1));
-                }
+                // A connection lands on the group's pads and tracks, never on
+                // bare fill: the fill that is finally written can differ from
+                // the model, and the host's checker counts a track that ends
+                // in a pour as dangling. Fill still decides which pads form
+                // one group.
                 for t in &groups[gi].terms {
                     tree_pts.push(t.pt);
                     for &(x, y) in &t.nodes {
@@ -882,7 +870,7 @@ impl<'a> Router<'a> {
                 // grown across the board is a poor goal and a fine start set:
                 // search from the tree to the group and turn the path round.
                 let area = |b: (i32, i32, i32, i32)| ((b.2 - b.0 + 1) as i64) * ((b.3 - b.1 + 1) as i64);
-                let reverse = !has_island && tb.is_some() && area(tbox) > 2 * area(sbox);
+                let reverse = tb.is_some() && area(tbox) > 2 * area(sbox);
                 let mut goal_mark = te;
                 if reverse {
                     self.tepoch += 1;

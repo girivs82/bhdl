@@ -41,6 +41,15 @@ fn env_f64(name: &str) -> Option<f64> {
 pub fn route_board(board: &Board, existing: &[Route], wanted: &[bool]) -> Result<Vec<Route>, String> {
     let text = crate::output::kicad::export_kicad_pcb(board, existing);
     let mut ob = kicad::read_board(&text)?;
+    // The exporter ships its own fill for every pour (regions, voids for
+    // other rails, thermal rings), and that fill is what the oracle grades.
+    // The pour model starts from it instead of from the bare outline, which
+    // would count pads as connected by copper that is never written.
+    if std::env::var("BHDL_PNR_OCTO_OUTLINE_POURS").is_err() {
+        for z in ob.zones.iter_mut() {
+            z.fill_is_mask = true;
+        }
+    }
 
     // Design rules come from the board itself, one class per track width.
     let cfg = &board.config;
@@ -100,9 +109,14 @@ pub fn route_board(board: &Board, existing: &[Route], wanted: &[bool]) -> Result
         .collect();
     let last_layer = board.layer_stack.layers.len().saturating_sub(1);
 
-    if let Ok(path) = std::env::var("BHDL_PNR_OCTO_DUMP") {
-        let _ = std::fs::write(path, &text);
-    }
+    // Debug aid: the board as the router read it, one file per call
+    // (placement trials run concurrently).
+    let dump = std::env::var("BHDL_PNR_OCTO_DUMP").ok().map(|path| {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::write(format!("{path}.{n}.in.kicad_pcb"), &text);
+        format!("{path}.{n}.out.kicad_pcb")
+    });
 
     // New tracks can cut a pour and strand pads that relied on it, so the
     // board is re-examined after each pass and stranded pads are routed.
@@ -172,6 +186,16 @@ pub fn route_board(board: &Board, existing: &[Route], wanted: &[bool]) -> Result
         let Some(i) = net_of.get(v.net as usize).copied().flatten() else { continue };
         let (x, y) = pt(v.at);
         routes[i].vias.push(RouteVia { x, y, from_layer: 0, to_layer: last_layer });
+    }
+    if let Some(path) = dump {
+        // The same board with the router's own copper on it.
+        let mut merged: Vec<Route> = existing.to_vec();
+        for (i, r) in routes.iter().enumerate() {
+            if !r.segments.is_empty() || !r.vias.is_empty() {
+                merged[i] = r.clone();
+            }
+        }
+        let _ = std::fs::write(path, crate::output::kicad::export_kicad_pcb(board, &merged));
     }
     Ok(routes)
 }

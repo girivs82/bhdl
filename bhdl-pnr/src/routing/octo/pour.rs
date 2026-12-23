@@ -99,14 +99,21 @@ pub fn simulate(board: &Board, ix: &Index, g: Nm) -> PourSim {
             if z.layers & (1 << l) == 0 {
                 continue;
             }
-            scan_fill(&grid, &z.outline, |x0, x1, y| {
+            let mut claim = |x0: i32, x1: i32, y: i32| {
                 for x in x0..=x1 {
                     let c = grid.cell(x, y);
                     if owner[c] == 0 {
                         owner[c] = zi as u16 + 1;
                     }
                 }
-            });
+            };
+            if z.fill_is_mask {
+                for poly in &z.fills {
+                    scan_fill(&grid, poly, &mut claim);
+                }
+            } else {
+                scan_fill(&grid, &z.outline, &mut claim);
+            }
         }
         // 2. Classify each owned node.
         let mut state = vec![NOT_ZONE; cells];

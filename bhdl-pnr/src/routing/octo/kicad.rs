@@ -451,6 +451,7 @@ pub fn read_board(text: &str) -> Result<Board, String> {
                     _ => 1,
                 };
                 let fill = node.find("fill");
+                let fills: Vec<Vec<Pt>> = node.find_all("filled_polygon").into_iter().map(pts_of).filter(|p| p.len() >= 3).collect();
                 for poly in node.find_all("polygon") {
                     let pts = pts_of(poly);
                     if pts.len() >= 3 {
@@ -466,6 +467,8 @@ pub fn read_board(text: &str) -> Result<Board, String> {
                             thermal_bridge: fill.and_then(|f| child_mm(f, "thermal_bridge_width")).unwrap_or(mm(0.5)),
                             connect,
                             priority: node.find("priority").and_then(|p| p.arg_f64(0)).unwrap_or(0.0) as i64,
+                            fills: fills.clone(),
+                            fill_is_mask: false,
                         });
                     }
                 }
