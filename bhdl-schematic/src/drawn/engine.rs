@@ -237,6 +237,96 @@ fn substitute(s: &str, args: &std::collections::BTreeMap<String, String>) -> Str
 /// Resolve and verify. Never fails: every problem lands in the report, and
 /// whatever could be resolved is still returned so it can be drawn and looked at.
 pub fn resolve(layout: &DrawnLayout, view: &NetView, lib: &SymbolLibrary) -> Resolved {
+    if layout.sheets.iter().all(|s| s.blocks.is_empty()) {
+        return resolve_with(layout, view, view, lib);
+    }
+    // Sheet blocks: resolve the circuit sheets first to learn which nets
+    // each one carries, then stand every sheet in as a part whose pins are
+    // the nets it shares with another sheet.
+    let mut circuit = layout.clone();
+    circuit.sheets.iter_mut().for_each(|s| s.blocks.clear());
+    let first = resolve_with(&circuit, view, view, lib);
+    let mut on_sheet: Vec<BTreeSet<String>> = vec![BTreeSet::new(); first.sheets.len()];
+    for (si, sheet) in first.sheets.iter().enumerate() {
+        for part in &sheet.parts {
+            let Some(inst) = view.instances.get(&part.inst) else { continue };
+            for name in part.sym.pins.iter().flat_map(|p| &p.names) {
+                if let Some(net) = inst.pins.get(name).and_then(|p| p.net.clone()) {
+                    on_sheet[si].insert(net);
+                }
+            }
+        }
+        on_sheet[si].extend(sheet.flags.iter().map(|f| f.net.clone()));
+    }
+    let mut with_blocks = view.clone();
+    for (si, sheet) in layout.sheets.iter().enumerate() {
+        let mut pins = BTreeMap::new();
+        for net in &on_sheet[si] {
+            let shared = on_sheet.iter().enumerate().any(|(sj, nets)| sj != si && nets.contains(net));
+            let Some(info) = view.nets.get(net).filter(|_| shared) else { continue };
+            let dir = match info.class {
+                "power" => "power",
+                "ground" => "ground",
+                _ => "inout",
+            };
+            pins.insert(net.clone(), super::brief::PinView { net: Some(net.clone()), dir });
+        }
+        with_blocks.instances.entry(sheet.name.clone()).or_insert(super::brief::InstView {
+            refdes: sheet.name.clone(),
+            class: "sheet".into(),
+            entity: format!("sheet {}", si + 1),
+            value: String::new(),
+            parent: None,
+            hints: BTreeMap::new(),
+            attrs: BTreeMap::new(),
+            pins,
+        });
+    }
+    resolve_with(layout, &with_blocks, view, lib)
+}
+
+/// A sheet block as a box part: its pins are nets. Display aliases apply
+/// unless the author renamed a pin.
+fn block_as_part(block: &super::layout::BlockPlace, layout: &DrawnLayout, view: &NetView) -> PartPlace {
+    let shown = |net: &str| match layout.net_names.get(net) {
+        Some(alias) => format!("{alias}={net}"),
+        None => net.to_string(),
+    };
+    let pins = match &block.pins {
+        Some(given) => {
+            let side = |v: &Vec<String>| v.iter().map(|e| if e.contains('=') || e.is_empty() { e.clone() } else { shown(e) }).collect();
+            super::layout::SidePins { left: side(&given.left), right: side(&given.right), top: side(&given.top), bottom: side(&given.bottom) }
+        }
+        None => {
+            let mut sides = super::layout::SidePins::default();
+            if let Some(inst) = view.instances.get(&block.sheet) {
+                for want in ["power", "ground", "inout"] {
+                    for (net, pin) in inst.pins.iter().filter(|(_, p)| p.dir == want) {
+                        if want == "inout" { sides.right.push(shown(net)) } else { sides.left.push(shown(net)) }
+                    }
+                }
+            }
+            sides
+        }
+    };
+    PartPlace {
+        inst: block.sheet.clone(),
+        at: block.at.clone(),
+        rot: 0,
+        flip: false,
+        symbol: Some("box".into()),
+        pins: Some(pins),
+        w: block.w,
+        map: BTreeMap::new(),
+        unit: None,
+        label: None,
+    }
+}
+
+/// `view` is what the drawing may place (parts, and sheets standing in as
+/// blocks); `real` is the netlist the drawing has to cover.
+fn resolve_with(layout: &DrawnLayout, view: &NetView, real: &NetView, lib: &SymbolLibrary) -> Resolved {
+    let is_block = |inst: &str| !real.instances.contains_key(inst) && view.instances.contains_key(inst);
     let mut report = Report::default();
     let mut sheets: Vec<RSheet> = Vec::new();
     // (instance, physical pin) → (sheet, point)
@@ -279,6 +369,20 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView, lib: &SymbolLibrary) -> Res
         let mut wires = ls.wires.clone();
         let mut flags = ls.flags.clone();
         let mut todo: Vec<(PartPlace, [i32; 2])> = ls.parts.iter().map(|p| (p.clone(), [0, 0])).collect();
+        for block in &ls.blocks {
+            if block.sheet == ls.name {
+                report.errors.push(format!("sheet \"{}\": a sheet cannot hold a block of itself", ls.name));
+            } else if real.instances.contains_key(&block.sheet) {
+                report.errors.push(format!(
+                    "sheet \"{}\": \"{}\" names both a sheet and a part; rename the sheet",
+                    ls.name, block.sheet
+                ));
+            } else if !layout.sheets.iter().any(|s| s.name == block.sheet) {
+                report.errors.push(format!("sheet \"{}\": there is no sheet named \"{}\"", ls.name, block.sheet));
+            } else {
+                todo.push((block_as_part(block, layout, view), [0, 0]));
+            }
+        }
         let mut pending_uses = ls.uses.iter();
         loop {
             for (place, origin) in todo.drain(..) {
@@ -568,6 +672,14 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView, lib: &SymbolLibrary) -> Res
             let Some(net) = pin_net(inst, pin) else { continue };
             let root = uf.find(idx[p]);
             comp_nets.entry(root).or_default().entry(net.clone()).or_default().push(format!("{inst}.{pin}"));
+            if is_block(inst) {
+                // A block pin is the net itself, as it leaves that sheet:
+                // connected by name, like a label.
+                net_flagged.entry(net.clone()).or_default().insert((si, root));
+                if ends.get(p).copied().unwrap_or(0) == 0 && !sheet.segs.iter().any(|s| inside(*p, s)) && !sheet.flags.iter().any(|f| f.at == *p) {
+                    report.warnings.push(format!("sheet \"{}\": block pin {inst}.{pin} is not wired to anything", sheet.name));
+                }
+            }
             net_comps.entry(net).or_default().insert((si, root));
         }
         for f in &sheet.flags {
@@ -612,9 +724,9 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView, lib: &SymbolLibrary) -> Res
     }
 
     // ── Pass 4: coverage and opens ──
-    report.parts_total = view.instances.len();
-    report.parts_placed = placed.len();
-    for (name, inst) in &view.instances {
+    report.parts_total = real.instances.len();
+    report.parts_placed = placed.iter().filter(|p| real.instances.contains_key(*p)).count();
+    for (name, inst) in &real.instances {
         if !placed.contains(name) {
             report.errors.push(format!("part {} ({}, {}) is not placed on any sheet", name, inst.refdes, inst.entity));
             continue;
@@ -685,7 +797,7 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView, lib: &SymbolLibrary) -> Res
         }
     }
 
-    Resolved { board: view.board.clone(), sheets, report }
+    Resolved { board: real.board.clone(), sheets, report }
 }
 
 /// Refdes / value / pin-name text for one placed part.

@@ -31,6 +31,10 @@ pub struct DrawnSheet {
     pub boxes: Vec<GroupBox>,
     #[serde(default)]
     pub parts: Vec<PartPlace>,
+    /// Blocks that stand for other sheets: what makes a sheet the
+    /// top-level block diagram.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<BlockPlace>,
     /// Template stamps, placed after this sheet's own parts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<Use>,
@@ -77,6 +81,27 @@ pub struct GroupBox {
     pub title: String,
     /// x0, y0, x1, y1
     pub rect: [i32; 4],
+}
+
+/// Another sheet drawn as a block. Its pins are NETS: any net that the
+/// sheet shares with another sheet may be shown, and a wire between two
+/// blocks is checked like any other wire (it may only join pins of one
+/// net). Wires name a block pin as `"<sheet name>.<net>"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockPlace {
+    /// The `name` of the sheet this block stands for.
+    pub sheet: String,
+    /// Top-left corner of the block's body.
+    pub at: Pt,
+    /// Which nets are shown, per side, in the box-pin grammar: `"VIN"`,
+    /// `""` for a gap, `"USB D+=USB_DP"` to rename on paper. Default:
+    /// every shared net, power and ground on the left, signals on the right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<SidePins>,
+    /// Body width in grid units (default: fitted to the pin names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

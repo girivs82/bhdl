@@ -22,6 +22,27 @@
   },
   "sheets": [
     {
+      "name": "Overview",
+      "size": [124, 86],
+      "blocks": [
+        {"sheet": "Power", "at": [16, 50], "w": 14, "pins": {"right": ["VBUS", "VCC_5V"], "bottom": ["RESET"]}},
+        {"sheet": "USB bridge", "at": [70, 18], "w": 28, "pins": {"left": ["VBUS", "VCC_5V"], "right": ["RESET"], "bottom": ["auto_R_tx1_2", "", "", "", "auto_U4_PD1"]}},
+        {"sheet": "ATmega328P and headers", "at": [70, 52], "w": 28, "pins": {"left": ["VCC_5V", "", "", ""], "top": ["auto_R_tx1_2", "", "", "", "auto_U4_PD1"], "bottom": ["RESET"]}}
+      ],
+      "wires": [
+        ["Power.VBUS", "x=46", "y=20", "USB bridge.VBUS"],
+        ["Power.VCC_5V", "ATmega328P and headers.VCC_5V"],
+        [[54, 54], "y=22", "USB bridge.VCC_5V"],
+        ["USB bridge.auto_R_tx1_2", "ATmega328P and headers.auto_R_tx1_2"],
+        ["USB bridge.auto_U4_PD1", "ATmega328P and headers.auto_U4_PD1"],
+        ["Power.RESET", "y=72", "x=84", "ATmega328P and headers.RESET"],
+        [[84, 72], "x=110", "^USB bridge.RESET"]
+      ],
+      "notes": [
+        {"text": "Ground is on every sheet and is not drawn here.", "at": [16, 80]}
+      ]
+    },
+    {
       "name": "Power",
       "size": [220, 130],
       "boxes": [

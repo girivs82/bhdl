@@ -55,7 +55,7 @@ fn uno_layout_verifies_against_netlist() {
     assert!(ok, "{log}");
     assert!(log.contains("connectivity VERIFIED against netlist"), "{log}");
     assert!(log.contains("0 readability warnings"), "{log}");
-    for n in 1..=3 {
+    for n in 1..=4 {
         let svg = std::fs::read_to_string(dir.join(format!("uno_{n}.svg"))).unwrap();
         assert!(svg.contains("wiring verified against netlist"));
     }
@@ -70,7 +70,7 @@ fn miswired_layout_is_rejected() {
     let (ok, log) = run(&dir, &board);
     assert!(!ok, "a miswired drawing must fail");
     assert!(log.contains("SHORT"), "{log}");
-    let svg = std::fs::read_to_string(dir.join("uno_2.svg")).unwrap();
+    let svg = std::fs::read_to_string(dir.join("uno_3.svg")).unwrap();
     assert!(svg.contains("NOT VERIFIED"));
 }
 
@@ -114,12 +114,12 @@ shape resistor {
     let (dir, board) = stage("bhdl_drawn_plain", &text);
     let (ok, log) = run(&dir, &board);
     assert!(ok, "{log}");
-    let plain = std::fs::read_to_string(dir.join("uno_1.svg")).unwrap();
+    let plain = std::fs::read_to_string(dir.join("uno_2.svg")).unwrap();
     let (dir, board) = stage_with("bhdl_drawn_restyled", &text, restyle);
     let (ok, log) = run(&dir, &board);
     assert!(ok, "{log}");
     assert!(log.contains("connectivity VERIFIED against netlist"), "{log}");
-    let restyled = std::fs::read_to_string(dir.join("uno_1.svg")).unwrap();
+    let restyled = std::fs::read_to_string(dir.join("uno_2.svg")).unwrap();
     let circles = |svg: &str| svg.matches("<circle").count();
     assert!(
         circles(&restyled) > circles(&plain),
@@ -137,4 +137,31 @@ fn a_unit_the_part_does_not_have_is_rejected() {
     let (ok, log) = run(&dir, &board);
     assert!(!ok, "an unknown unit must fail");
     assert!(log.contains("has no unit \"C\""), "{log}");
+}
+
+#[test]
+fn overview_blocks_are_checked_like_any_other_wiring() {
+    // Run the overview's VBUS wire into the USB bridge's +5V pin instead:
+    // two nets joined on the block diagram.
+    let bad = layout().replace(
+        r#"["Power.VBUS", "x=46", "y=20", "USB bridge.VBUS"]"#,
+        r#"["Power.VBUS", "x=46", "y=20", "USB bridge.VCC_5V"]"#,
+    );
+    assert_ne!(bad, layout(), "fixture wire not found");
+    let (dir, board) = stage("bhdl_drawn_root_short", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok, "a block diagram that joins two nets must fail");
+    assert!(log.contains("sheet \"Overview\": SHORT"), "{log}");
+
+    // A block may only show nets its sheet really shares: USB D+ never
+    // leaves the USB bridge sheet.
+    let bad = layout().replace(
+        r#"{"sheet": "Power", "at": [16, 50], "w": 14, "pins": {"right": ["VBUS", "VCC_5V"]"#,
+        r#"{"sheet": "Power", "at": [16, 50], "w": 14, "pins": {"right": ["VBUS", "VCC_5V", "USB_DP"]"#,
+    );
+    assert_ne!(bad, layout(), "fixture block not found");
+    let (dir, board) = stage("bhdl_drawn_root_pin", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok, "a block pin for a net the sheet does not share must fail");
+    assert!(log.contains("USB_DP"), "{log}");
 }

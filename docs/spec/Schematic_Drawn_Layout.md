@@ -127,6 +127,27 @@ units are the `part` blocks of the part's symbol; a unit the part does not
 declare is an error. For a part without units, `unit` is only the letter
 after the reference and each placement gives its own `pins`.
 
+**Overview sheet.** A sheet may hold `blocks`: other sheets drawn as
+boxes. This is how the top-level block diagram is made, normally as the
+first sheet.
+
+```jsonc
+"blocks": [
+  { "sheet": "Power", "at": [16, 50], "w": 14,
+    "pins": { "right": ["VBUS", "VCC_5V"], "bottom": ["RESET"] } }
+],
+"wires": [ ["Power.VBUS", "x=46", "y=20", "USB bridge.VBUS"] ]
+```
+
+A block's pins are nets, in the box-pin grammar, and a wire names one as
+`"<sheet name>.<net>"`. A block may show any net its sheet shares with
+another sheet, and need not show them all (ground is usually left off).
+Without `pins` it shows every shared net, power and ground on the left.
+The check is the same as for parts: a wire that joins block pins of two
+different nets is a SHORT, and a pin for a net the sheet does not share
+is an error. A shown pin with nothing on it is a readability warning.
+Net display aliases apply to the pin names.
+
 **Wire points.** `[x, y]`; `"R1.2"` (a pin); `"x=40"`, `"y=12"` (move to a
 column / row); `"dx=5"`, `"dy=-3"`. Points not on a common row or column
 are joined by an elbow, horizontal first — `"^R1.2"` goes vertical first.
@@ -177,8 +198,8 @@ silently draw nothing.
   a part with no shape is a box. A `symbol` block cannot yet draw several
   physical pins as one (a layout's `"GND=GND1,GND2"` can), and there is no
   importer yet that turns an SVG or a KiCad symbol into a `shape` block.
-* **Root sheet.** Sheets are flat and joined by labels; there is no
-  top-level block diagram with sheet pins yet.
+* **Overview blocks** are plain boxes; they do not link to their sheets
+  in the HTML view, and the overview does not show board ports.
 * **KiCad export.** The resolved geometry (parts, pin points, segments,
   labels) maps directly onto `.kicad_sch`; `kicad-cli sch erc` would then
   be a second, independent check.
