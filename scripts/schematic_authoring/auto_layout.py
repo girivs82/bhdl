@@ -29,8 +29,10 @@ Method ("banded fan-out"):
 * Any other net that reaches another anchor ends in a named label. Parts
   between two rails (decoupling) hang on their owner's supply lane, or
   form a bank under the anchor whose name they share, or on a last sheet.
-* Cells (an anchor with everything around it) are packed onto sheets in
-  rows.
+* Cells (an anchor with everything around it) are sorted into functional
+  groups: the circuits that make or switch a supply rail, then one group
+  per large IC with the cells that share most signal nets with it. Each
+  group is packed in rows onto its own sheet or sheets.
 """
 import json
 import re
@@ -77,6 +79,7 @@ class Cell:
         self.name = name
         self.parts, self.wires, self.flags = [], [], []
         self.title = None
+        self.unit_pins = None      # for one unit of a multi-unit part: its pins
         self.x0 = self.y0 = self.x1 = self.y1 = 0
 
     def merge(self, other, dx, dy):
@@ -450,6 +453,7 @@ class Layouter:
         cell = Cell(name)
         self.placed.add(name)
         unit = view.get('unit')
+        cell.unit_pins = set(view['pins']) if unit else None
         cell.parts.append(dict(inst=name, at=[0, 0], **({'unit': unit} if unit else {})))
         left, right = self.side_pins(view)
         ext = {-1: 0, 1: 0}
@@ -614,31 +618,141 @@ class Layouter:
             cells.append(rest)
         return self.pack(cells)
 
-    def pack(self, cells):
-        """Shelf packing: rows of cells, a new sheet when one is full."""
+    def groups(self, cells):
+        """Sort cells into functional groups, one or more sheets each:
+        everything that makes or switches a supply rail; then one group per
+        large IC with the cells that share most signal nets with it."""
         order = {c.name: k for k, c in enumerate(cells)}
-        cells = sorted(cells, key=lambda c: (c.name in self.two, self.inst.get(c.name, {}).get('class') == 'connector', order[c.name]))
-        sheets, cur, x, y, row_h = [], [], 8, 12, 0
-        def flush():
-            nonlocal cur, x, y, row_h
-            if cur:
-                sheets.append(cur)
-            cur, x, y, row_h = [], 8, 12, 0
+        nets = {}
         for c in cells:
-            w, h = c.x1 - c.x0 + 6, c.y1 - c.y0 + 8
-            if x > 8 and x + w > SHEET_W:
-                x, y, row_h = 8, y + row_h + 4, 0
-            if cur and y + h > SHEET_H:
-                flush()
-            cur.append((c, x - c.x0 + 3, y - c.y0 + 5, x, y, w, h))
-            x, row_h = x + w + 4, max(row_h, h)
+            mine = set()
+            for p in c.parts:
+                only = c.unit_pins if p['inst'] == c.name else None
+                mine |= {v['net'] for k, v in self.inst[p['inst']]['pins'].items() if v.get('net') and (only is None or k in only)}
+            nets[id(c)] = mine
+        signal = lambda c: nets[id(c)] - self.rail
+        supply = lambda n: n in self.rail and not self.is_gnd(n)
+        feeds = lambda c: any(supply(n) for n in nets[id(c)])
+        # A regulator, or a part that joins two supply rails (a power switch).
+        def joins(c):
+            for p in c.parts:
+                if p['inst'] in self.shaped:
+                    only = c.unit_pins if p['inst'] == c.name else None
+                    if len({v.get('net') for k, v in self.inst[p['inst']]['pins'].items() if supply(v.get('net')) and (only is None or k in only)}) > 1:
+                        return True
+            return False
+        stage = lambda c: joins(c) or any(self.is_stage(p['inst']) for p in c.parts)
+        size = lambda c: sum(1 for v in self.inst[c.name]['pins'].values() if v.get('net'))
+        hub = lambda c: (c.name in self.inst and c.name not in self.two and c.name not in self.shaped
+                         and self.inst[c.name].get('class') != 'connector' and not stage(c))
+        hubs = [c for c in cells if hub(c) and size(c) >= SMALL]
+        if not hubs:
+            hubs = sorted((c for c in cells if hub(c)), key=lambda c: -size(c))[:1]
+        power = [c for c in cells if stage(c) or c.name == 'rails']
+        groups = [['power', power]] + [[h.name, [h]] for h in hubs]
+        rest = [c for c in cells if c not in power and c not in hubs]
+        while rest:
+            best = None
+            for c in rest:
+                for g in groups:
+                    k = len(signal(c) & set().union(*[signal(m) for m in g[1]])) if g[1] else 0
+                    if k and (best is None or k > best[0]):
+                        best = (k, c, g)
+            if best is None:
+                # Nothing shares a signal with what is placed: a part that
+                # sits on a supply rail belongs with the power circuits.
+                c = next((c for c in rest if feeds(c) and (power or len(groups) == 1)), None)
+                if c is None:
+                    break
+                best = (0, c, groups[0])
+            best[2][1].append(best[1])
+            rest.remove(best[1])
+        if rest:
+            groups.append(['other', rest])
+        key = lambda c: (c.name == 'rails', c.name in self.two, self.inst.get(c.name, {}).get('class') == 'connector', order[c.name])
+        # Power cells in the order the power flows: a cell that makes a
+        # rail comes before the cells that take it in.
+        made = {id(c): set(self.made_rails(c)) for c in groups[0][1]}
+        def depth(c, seen=()):
+            ins = {n for n in nets[id(c)] if supply(n)} - made[id(c)]
+            return 1 + max([depth(o, seen + (id(c),)) for o in groups[0][1] if id(o) not in seen and o is not c and made[id(o)] & ins] + [0])
+        rank = {id(c): depth(c) for c in groups[0][1]}
+        out = []
+        for name, members in groups:
+            if members:
+                k = (lambda c: (c.name == 'rails', rank[id(c)], order[c.name])) if name == 'power' else key
+                out.append((name, sorted(members, key=k)))
+        return out
+
+    def made_rails(self, cell):
+        """The supply rails a power cell delivers: those it touches other
+        than on a regulator's input pins."""
+        stages = [p['inst'] for p in cell.parts if self.is_stage(p['inst'])]
+        taken = {v.get('net') for i in stages for pin, v in self.inst[i]['pins'].items() if INPUT_PIN.match(pin)}
+        out = []
+        for p in cell.parts if stages else []:
+            for pin, v in sorted(self.inst[p['inst']]['pins'].items()):
+                n = v.get('net')
+                if n in self.rail and not self.is_gnd(n) and n not in taken and n not in out:
+                    out.append(n)
+        return out
+
+    def group_title(self, name, placed, part):
+        cells = [c for c, *_ in placed]
+        again = ' (%d)' % part if part > 1 else ''
+        if name == 'power':
+            made = [self.shown(n) for c in cells for n in self.made_rails(c)]
+            made = list(dict.fromkeys(made))
+            if not made and all(c.name == 'rails' for c in cells):
+                return 'Power · decoupling'
+            return 'Power' + (' · ' + ', '.join(made[:4]) if made else again)
+        if name == 'other':
+            return 'Other circuits' + again
+        i = self.inst[name]
+        label = i.get('hints', {}).get('part_no') or i['entity']
+        kinds = {self.inst[p['inst']].get('class') for c in cells for p in c.parts if p['inst'] != name and p['inst'] not in self.two}
+        extra = [w for k, w in (('connector', 'connectors'), ('opamp', 'analog'), ('crystal', 'clock'), ('oscillator', 'clock')) if k in kinds]
+        extra = list(dict.fromkeys(extra))
+        if part > 1:
+            return label + ' · ' + (extra[0] if extra else 'continued')
+        return label + (' and ' + extra[0] if extra else '')
+
+    def pack(self, cells):
+        """Shelf packing, one functional group after another: rows of
+        cells, a new sheet when one is full or a new group starts."""
+        sheets, cur, x, y, row_h = [], [], 8, 12, 0
+        group = col = None
+        def flush():
+            nonlocal cur, x, y, row_h, col
+            if cur:
+                sheets.append((group, cur))
+            cur, x, y, row_h, col = [], 8, 12, 0, None
+        for name, members in self.groups(cells):
+            flush()
+            group = name
+            for c in members:
+                w, h = c.x1 - c.x0 + 6, c.y1 - c.y0 + 8
+                if col and col[1] + h <= y + row_h and w <= max(col[2], SHEET_W - col[0]):
+                    # Room under the last cell of this row: stack it there.
+                    cur.append((c, col[0] - c.x0 + 3, col[1] - c.y0 + 5, col[0], col[1], w, h))
+                    x = max(x, col[0] + w + 4)
+                    col = (col[0], col[1] + h + 4, max(col[2], w))
+                    continue
+                if x > 8 and x + w > SHEET_W:
+                    x, y, row_h = 8, y + row_h + 4, 0
+                if cur and y + h > SHEET_H:
+                    flush()
+                cur.append((c, x - c.x0 + 3, y - c.y0 + 5, x, y, w, h))
+                col = (x, y + h + 4, w)
+                x, row_h = x + w + 4, max(row_h, h)
         flush()
         out = []
-        for n, placed in enumerate(sheets):
+        seen = {}
+        for n, (name, placed) in enumerate(sheets):
+            seen[name] = seen.get(name, 0) + 1
             width = max(px + w for _, _, _, px, _, w, _ in placed) + 8
             height = max(py + h for _, _, _, _, py, _, h in placed) + 16
-            big = next((c for c, *_ in placed if c.name in self.inst and c.name not in self.two), None)
-            title = '%d · %s' % (n + 1, (big.title.split(' · ')[1] if big else 'Rails'))
+            title = '%d · %s' % (n + 1, self.group_title(name, placed, seen[name]))
             sh = Sheet(title, [max(width, 60), max(height, 40)])
             for c, ox, oy, px, py, w, h in placed:
                 mv = lambda p: [p[0] + ox, p[1] + oy] if isinstance(p, list) else p
@@ -656,7 +770,6 @@ class Layouter:
                     sh.d['flags'].append(g)
             out.append(sh)
         return out
-
 
 def main():
     brief = json.load(open(sys.argv[1]))

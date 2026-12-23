@@ -108,10 +108,14 @@ work, into `tests/scratch/auto/`. Its rules:
   across. A transistor driven by an IC pin sits at the end of that pin's
   lane.
 - Any other net that reaches another anchor ends in a named label.
+- Sheets follow function. Everything that makes or switches a supply rail
+  goes on power sheets, in the order the power flows and named after the
+  rails made there. Each large IC then gets a sheet with the parts that
+  share most signal nets with it.
 
 The result verifies and reads correctly pin by pin, but it does not show
-the board's structure the way a drawn layout does: there are no functional
-sheets, links between two large ICs are labels, and a part between two
+the board's structure the way a drawn layout does: there is no overview
+sheet, links between two large ICs are labels, and a part between two
 pins of the same IC (a boot capacitor) is a labelled spur. Use it as a
 starting point or a fallback, not as the finished drawing. It is a
 prototype in Python; the checker and renderer it relies on are the real
