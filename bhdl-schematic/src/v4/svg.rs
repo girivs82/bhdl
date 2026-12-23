@@ -734,7 +734,7 @@ fn parse_val(txt: &str) -> Option<f64> {
     num.trim().parse::<f64>().ok().map(|v| v * mult)
 }
 
-fn value_of(netlist: &Netlist, inst: &str) -> String {
+pub(crate) fn value_of(netlist: &Netlist, inst: &str) -> String {
     let raw = netlist
         .instances
         .values()
