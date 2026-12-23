@@ -374,3 +374,33 @@ fn a_layout_file_that_no_longer_matches_falls_back_to_the_previous_document() {
     let (_, ok, log) = visualize("bhdl_drawn_stale_named", "precision_opamp_circuit.bhdl", Some(&stale), &["--layout", dir.join("precision_opamp_circuit.bhdl.sch.json").to_str().unwrap()]);
     assert!(!ok, "{log}");
 }
+
+#[test]
+fn a_small_board_is_drawn_on_one_sheet() {
+    let (dir, ok, log) = draw_without_layout("bhdl_drawn_auto_555", "555_astable_oscillator.bhdl", &[]);
+    assert!(ok, "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist — 8/8 parts"), "{log}");
+    assert!(dir.join("auto_1.svg").exists());
+    assert!(!dir.join("auto_2.svg").exists(), "eight parts need one sheet, and no overview");
+}
+
+#[test]
+fn two_ics_that_talk_to_each_other_are_wired_pin_to_pin() {
+    let (_, ok, log) = draw_without_layout("bhdl_drawn_auto_ddr", "test_ddr_swizzle.bhdl", &[]);
+    assert!(ok, "{log}");
+    // Every net but ground is a wire between the two parts.
+    assert!(log.contains("17 nets (16 fully wired, 1 by flag)"), "{log}");
+}
+
+#[test]
+fn an_undeclared_supply_net_is_drawn_as_a_rail() {
+    let saved = std::env::temp_dir().join("bhdl_drawn_auto_ftdi.sch.json");
+    let (_, ok, log) = draw_without_layout("bhdl_drawn_auto_ftdi", "test_ftdi_breakout.bhdl", &["--save-layout", saved.to_str().unwrap()]);
+    assert!(ok, "{log}");
+    assert!(log.contains("0 readability warnings"), "{log}");
+    let layout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    let flags = layout["sheets"][0]["flags"].as_array().unwrap();
+    // VCC_5V is not declared `power` on this board; the FT232's supply pins make it one.
+    assert!(flags.iter().any(|f| f["net"] == "VCC_5V" && f["style"] == "pwr"), "VCC_5V should carry a supply symbol");
+    assert_eq!(layout["sheets"].as_array().unwrap().len(), 1);
+}

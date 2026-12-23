@@ -27,6 +27,8 @@
 //! * A part between two pins of one anchor (a crystal, a boot capacitor)
 //!   stands between those pins' lanes. Feedback around an op-amp goes
 //!   around its symbol.
+//! * A net is a supply, declared or not, when every IC pin on it is a power
+//!   pin. A ferrite, inductor or fuse between two supplies is drawn in line.
 //! * Any other net that reaches another anchor ends in a named label.
 //!   Parts between two rails (decoupling) hang on their owner's supply
 //!   lane, or form a bank under the anchor whose name they share, or on a
@@ -35,7 +37,8 @@
 //!   functional groups: the circuits that make or switch a supply rail,
 //!   then one group per large IC or per block of the board's hierarchy.
 //!   Each group is packed in rows onto its own sheet or sheets, and an
-//!   overview sheet with every sheet as a block comes first.
+//!   overview sheet with every sheet as a block comes first. A board that
+//!   fits on one sheet is drawn on one.
 //!
 //! The result always has to pass [`super::engine::resolve`] like any other
 //! layout; nothing here is trusted.
@@ -53,14 +56,44 @@ const TAP: i32 = 10;
 /// Most pins a part may have to sit at another's lanes.
 const SMALL: usize = 8;
 const POWER_STAGE: [&str; 4] = ["regulator", "protection_ic", "load_switch", "converter"];
+/// Classes drawn with a two-terminal symbol.
+const LANE_PART: [&str; 17] = [
+    "resistor", "capacitor", "inductor", "ferrite_bead", "led", "diode", "tvs_diode", "protection", "varistor", "fuse", "crystal",
+    "pushbutton", "switch", "passive", "battery", "thermistor", "",
+];
 const SERIES_POWER: [&str; 3] = ["inductor", "ferrite_bead", "fuse"];
 
 /// Lay a board out from its brief. The brief's instances must carry their
 /// `shapes` (see [`super::symbols::shapes_of`]).
 pub fn auto_layout(view: &NetView) -> DrawnLayout {
     let mut auto = Auto::new(view);
-    let sheets = auto.run();
+    let mut sheets = auto.run();
+    // The engine draws a supply or ground symbol by the net's declared
+    // class; an implied supply has to ask for it.
+    for sheet in &mut sheets {
+        for f in &mut sheet.flags {
+            if f.style.is_none() {
+                if let Some(ground) = f.net.as_ref().and_then(|n| auto.implied.get(n)) {
+                    f.style = Some(if *ground { "gnd" } else { "pwr" }.to_string());
+                }
+            }
+        }
+    }
     DrawnLayout { version: 1, net_names: auto.alias, templates: BTreeMap::new(), sheets }
+}
+
+/// A ground pin, by its name.
+fn is_ground_pin(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    let base = up.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    matches!(base, "GND" | "AGND" | "DGND" | "PGND" | "SGND" | "VSS" | "VSSA" | "AVSS" | "DVSS" | "EP" | "PAD" | "EPAD" | "COM")
+}
+
+/// A supply pin, by its name.
+fn is_supply_pin(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    let base = up.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    ["VCC", "VDD", "AVCC", "AVDD", "DVCC", "DVDD", "PVCC", "PVDD"].iter().any(|k| base.starts_with(k)) || matches!(base, "VBAT" | "VBUS" | "V+" | "VS")
 }
 
 /// A supply or control input of a power stage, by its pin name.
@@ -279,12 +312,46 @@ struct Auto<'a> {
     decap_owner: BTreeMap<String, String>,
     sats: BTreeMap<String, Vec<(String, Vec<String>)>>,
     shaped: BTreeMap<String, &'a [ShapeView]>,
+    /// Nets the board does not declare as supplies but that are: every IC
+    /// pin on them is a power pin. Value: true for a ground.
+    implied: BTreeMap<String, bool>,
+    /// One-pin parts (test points) by net.
+    ones: BTreeMap<String, Vec<String>>,
 }
 
 impl<'a> Auto<'a> {
     fn new(view: &'a NetView) -> Self {
-        let rail: BTreeSet<String> =
+        let mut rail: BTreeSet<String> =
             view.nets.iter().filter(|(_, v)| v.class == "power" || v.class == "ground").map(|(n, _)| n.clone()).collect();
+        // A net is a supply, declared or not, when every IC pin on it is a
+        // power pin and it reaches at least three pins.
+        let mut ic_pins: BTreeMap<&String, Vec<(&String, &'static str)>> = BTreeMap::new();
+        let mut ones: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, inst) in &view.instances {
+            if inst.pins.len() == 1 {
+                if let Some(net) = inst.pins.values().next().and_then(|v| v.net.as_ref()) {
+                    ones.entry(net.clone()).or_default().push(name.clone());
+                }
+            }
+            if inst.pins.len() <= 2 || inst.class == "connector" {
+                continue;
+            }
+            for (p, v) in &inst.pins {
+                if let Some(net) = &v.net {
+                    ic_pins.entry(net).or_default().push((p, v.dir));
+                }
+            }
+        }
+        let mut implied: BTreeMap<String, bool> = BTreeMap::new();
+        for (net, pins) in ic_pins {
+            let ground = pins.iter().all(|(p, d)| *d == "ground" || is_ground_pin(p));
+            let supply = pins.iter().all(|(p, d)| *d == "power" || is_supply_pin(p));
+            if rail.contains(net) || view.nets[net].pins.len() < 3 || !(ground || supply) {
+                continue;
+            }
+            implied.insert(net.clone(), ground);
+            rail.insert(net.clone());
+        }
         let mut alias = BTreeMap::new();
         let mut taken: BTreeSet<String> = view.nets.keys().cloned().collect();
         for n in view.nets.keys() {
@@ -297,7 +364,9 @@ impl<'a> Auto<'a> {
         }
         let mut two = BTreeMap::new();
         for (name, inst) in &view.instances {
-            if inst.pins.len() != 2 {
+            // Only a two-terminal component is a part in a lane; a two-pin
+            // connector or IC is a box.
+            if inst.pins.len() != 2 || !LANE_PART.contains(&inst.class.replace('-', "_").as_str()) {
                 continue;
             }
             let mut pins: Vec<(String, Option<String>)> = inst.pins.iter().map(|(p, v)| (p.clone(), v.net.clone())).collect();
@@ -332,6 +401,8 @@ impl<'a> Auto<'a> {
             decap_owner: BTreeMap::new(),
             sats: BTreeMap::new(),
             shaped: BTreeMap::new(),
+            implied,
+            ones,
         }
     }
 
@@ -341,7 +412,7 @@ impl<'a> Auto<'a> {
     }
 
     fn is_gnd(&self, net: &str) -> bool {
-        self.view.nets.get(net).map(|n| n.class == "ground").unwrap_or(false)
+        self.implied.get(net).copied().unwrap_or_else(|| self.view.nets.get(net).map(|n| n.class == "ground").unwrap_or(false))
     }
 
     fn is_rail(&self, net: &str) -> bool {
@@ -369,6 +440,28 @@ impl<'a> Auto<'a> {
         self.two[name].iter().all(|(_, n)| n.as_deref().map(|n| self.is_rail(n)).unwrap_or(false))
     }
 
+    /// A ferrite, inductor or fuse from one supply rail to another.
+    fn is_link(&self, name: &str) -> bool {
+        self.is_series(name) && self.two[name].iter().all(|(_, n)| n.as_deref().map(|n| self.supply(n)).unwrap_or(false))
+    }
+
+    /// A link is drawn in line, a supply symbol at each end.
+    fn link(&mut self, name: &str) -> Cell {
+        let mut cell = Cell::new(name);
+        self.placed.insert(name.to_string());
+        let [(p1, n1), (p2, n2)] = self.two[name].clone();
+        cell.parts.push(part(name, Pt::Abs([0, 0]), 0));
+        for (s, p, net) in [(-1, p1, n1), (1, p2, n2)] {
+            let net = net.unwrap_or_default();
+            let rf = pin_ref(name, &p);
+            cell.wires.push(vec![Pt::Ref(rf.clone()), Pt::Ref(format!("{rf}@{},0", 5 * s))]);
+            cell.flags.push(flag(Pt::Ref(format!("{rf}@{},0", 5 * s)), &net, None, None, 3));
+        }
+        (cell.x0, cell.x1, cell.y0, cell.y1) = (-14, 14, -10, 6);
+        cell.title = Some("SUPPLY LINK".into());
+        cell
+    }
+
     /// (pin on `net`, other pin, other net, is `net` on the first pin).
     fn ends(&self, name: &str, net: &str) -> (String, String, Option<String>, bool) {
         let [(p1, n1), (p2, n2)] = &self.two[name];
@@ -382,6 +475,11 @@ impl<'a> Auto<'a> {
     fn is_stage(&self, name: &str) -> bool {
         let class = &self.inst(name).class;
         POWER_STAGE.iter().any(|k| class.contains(k))
+    }
+
+    /// An inductor, ferrite or fuse: a part a supply runs through.
+    fn is_series(&self, name: &str) -> bool {
+        SERIES_POWER.contains(&self.inst(name).class.replace('-', "_").as_str())
     }
 
     fn part_label(inst: &InstView) -> &str {
@@ -531,7 +629,7 @@ impl<'a> Auto<'a> {
             let (mut hang, mut inline, mut feed): (Vec<String>, Vec<String>, Option<String>) = (Vec::new(), Vec::new(), None);
             for c in cands {
                 let other = self.ends(&c, &net).2;
-                let series = SERIES_POWER.contains(&view.instances[&c].class.as_str());
+                let series = self.is_series(&c);
                 let to_supply = other.as_deref().map(|o| self.supply(o)).unwrap_or(false);
                 if owner.is_some() && joined == 0 && feed.is_none() && to_supply && series {
                     feed = Some(c);
@@ -555,7 +653,37 @@ impl<'a> Auto<'a> {
                     .or(inline.first())
                     .cloned()
             };
-            let hung: Vec<String> = hang.into_iter().chain(inline.into_iter().filter(|c| Some(c) != cont.as_ref())).collect();
+            // A part to another signal net hangs here with a label only
+            // when nothing else will draw it: a lane of this box still to
+            // come, or a chain through that net, reaches it with a wire.
+            let waits = |this: &Self, c: &String| {
+                let other = this.ends(c, &net).2.unwrap_or_default();
+                !this.owned.contains(&other)
+                    && (own_nets.contains(&other)
+                        || this.on_net.get(&other).map(|v| v.iter().any(|o| o != c && !this.placed.contains(o) && !this.is_bank(o))).unwrap_or(false))
+            };
+            let hung: Vec<String> =
+                hang.into_iter().chain(inline.into_iter().filter(|c| Some(c) != cont.as_ref() && !waits(self, c))).collect();
+            for t in self.ones.get(&net).cloned().unwrap_or_default() {
+                if self.placed.contains(&t) {
+                    continue;
+                }
+                // A test point: a small box standing on the lane.
+                self.placed.insert(t.clone());
+                drawn += 1;
+                let pin = self.inst(&t).pins.keys().next().cloned().unwrap_or_default();
+                let x = cursor + if at.s > 0 { 4 } else { 10 };
+                let mut body = part(&t, at.pt(x + 2 * at.s, -6), 0);
+                body.symbol = Some("box".into());
+                body.w = Some(6);
+                body.pins = Some(SidePins { left: vec![pin.clone()], ..Default::default() });
+                body.label = Some("above".into());
+                cell.parts.push(body);
+                main.push(at.pt(x, 0));
+                cell.wires.push(vec![at.pt(x, 0), Pt::Ref(pin_ref(&t, &pin))]);
+                cursor = x + if at.s > 0 { 10 } else { 2 };
+                up = up.max(12);
+            }
             for c in hung {
                 let (pn, po, other, first) = self.ends(&c, &net);
                 self.placed.insert(c.clone());
@@ -717,12 +845,43 @@ impl<'a> Auto<'a> {
             right.sort_by_key(|k| !self.is_rail(&ents[*k].net));
         }
 
+        let mut twos: Vec<String> = self.two.keys().cloned().collect();
+        twos.sort_by_key(|c| natural(c));
+        // Two pins with a part between them belong on the same side: an
+        // undirected pin crosses over to its partner.
+        if join.is_none() && !stage {
+            let was_free: BTreeSet<usize> = free.iter().copied().collect();
+            let mut paired: BTreeSet<usize> = BTreeSet::new();
+            for c in &twos {
+                let [(_, n1), (_, n2)] = &self.two[c];
+                let (Some(n1), Some(n2)) = (n1, n2) else { continue };
+                if self.placed.contains(c) || n1 == n2 || self.is_rail(n1) || self.is_rail(n2) {
+                    continue;
+                }
+                let (Some(&a), Some(&b)) = (by_net.get(n1.as_str()), by_net.get(n2.as_str())) else { continue };
+                if paired.contains(&a) || paired.contains(&b) {
+                    continue;
+                }
+                let (al, bl) = (left.contains(&a), left.contains(&b));
+                if al == bl || !(al || right.contains(&a)) || !(bl || right.contains(&b)) {
+                    continue;
+                }
+                // A pin with a direction moves only when neither is free;
+                // the wire is worth more than the side.
+                let (mv, stay) = if was_free.contains(&a) && !was_free.contains(&b) { (a, b) } else { (b, a) };
+                let (from, to) = if left.contains(&mv) { (&mut left, &mut right) } else { (&mut right, &mut left) };
+                from.retain(|k| *k != mv);
+                let at = to.iter().position(|k| *k == stay).expect("partner on its side");
+                to.insert(at + 1, mv);
+                paired.insert(a);
+                paired.insert(b);
+            }
+        }
+
         // A part between two pins of this box (a crystal, a boot capacitor)
         // stands between their lanes, which are made neighbours.
         let mut bridges: Vec<(String, usize, usize, i32)> = Vec::new();
         let mut used: BTreeSet<String> = BTreeSet::new();
-        let mut twos: Vec<String> = self.two.keys().cloned().collect();
-        twos.sort_by_key(|c| natural(c));
         for (side, sd) in [(&mut left, -1), (&mut right, 1)] {
             let at: BTreeMap<String, usize> =
                 side.iter().filter(|k| !self.is_rail(&ents[**k].net)).map(|k| (ents[*k].net.clone(), *k)).collect();
@@ -1151,15 +1310,16 @@ impl<'a> Auto<'a> {
     // ── everything ──
     fn run(&mut self) -> Vec<DrawnSheet> {
         let view = self.view;
-        let mut anchors: Vec<String> = view.instances.iter().filter(|(_, i)| i.pins.len() > 2).map(|(n, _)| n.clone()).collect();
+        let mut anchors: Vec<String> =
+            view.instances.iter().filter(|(n, i)| i.pins.len() >= 2 && !self.two.contains_key(*n)).map(|(n, _)| n.clone()).collect();
         anchors.sort_by_key(|n| (std::cmp::Reverse(self.size(n)), n.clone()));
         self.shaped =
-            anchors.iter().filter(|n| !view.instances[*n].shapes.is_empty()).map(|n| (n.clone(), view.instances[n].shapes.as_slice())).collect();
+            anchors.iter().filter(|n| !view.instances[*n].shapes.is_empty() && view.instances[*n].pins.len() > 2).map(|n| (n.clone(), view.instances[n].shapes.as_slice())).collect();
         let boxes: Vec<String> = anchors.iter().filter(|a| !self.shaped.contains_key(*a)).cloned().collect();
         let mut twos: Vec<String> = self.two.keys().cloned().collect();
         twos.sort_by_key(|c| natural(c));
         // Rail-to-rail parts belong to the anchor whose name they share.
-        let banks: Vec<String> = twos.iter().filter(|c| self.is_bank(c)).cloned().collect();
+        let banks: Vec<String> = twos.iter().filter(|c| self.is_bank(c) && !self.is_link(c)).cloned().collect();
         for c in &banks {
             let (mut best, mut score) = (None, 0);
             let y: Vec<&str> = c.split('_').collect();
@@ -1171,6 +1331,40 @@ impl<'a> Auto<'a> {
                     score = k;
                 }
             }
+            // Else the part it sits inside, else the only IC on its rail.
+            let best = best.or_else(|| {
+                let parent = view.instances[c].parent.clone().filter(|p| anchors.contains(p));
+                parent.or_else(|| {
+                    let rails: Vec<String> = self.two[c].iter().filter_map(|(_, n)| n.clone()).filter(|n| !self.is_gnd(n)).collect();
+                    let [rail] = rails.as_slice() else { return None };
+                    let mut on: Vec<&String> = anchors
+                        .iter()
+                        .filter(|a| view.instances[*a].class != "connector")
+                        .filter(|a| view.instances[*a].pins.values().any(|v| v.net.as_ref() == Some(rail)))
+                        .collect();
+                    if on.len() == 1 {
+                        return on.pop().cloned();
+                    }
+                    // Several parts share the rail: the one the capacitor
+                    // is named for (`c_gate` for `gate`), else the one
+                    // regulator that makes the rail, for a few bulk parts.
+                    let padded = format!("_{}_", c.to_lowercase());
+                    let mut named: Vec<&String> = on.iter().copied().filter(|a| padded.contains(&format!("_{}_", a.to_lowercase()))).collect();
+                    named.sort_by_key(|a| std::cmp::Reverse(a.len()));
+                    if let Some(a) = named.first() {
+                        return Some((*a).clone());
+                    }
+                    let makers: Vec<&String> = on
+                        .iter()
+                        .copied()
+                        .filter(|a| self.is_stage(a))
+                        .filter(|a| view.instances[*a].pins.iter().any(|(p, v)| v.net.as_ref() == Some(rail) && !is_input_pin(p)))
+                        .collect();
+                    let [maker] = makers.as_slice() else { return None };
+                    let held = self.decaps.get(*maker).and_then(|m| m.get(rail)).map(Vec::len).unwrap_or(0);
+                    if held < 6 { Some((*maker).clone()) } else { None }
+                })
+            });
             if let Some(best) = best {
                 self.decap_owner.insert(c.clone(), best.clone());
                 for (_, n) in self.two[c].clone() {
@@ -1201,16 +1395,17 @@ impl<'a> Auto<'a> {
                 let mine: BTreeSet<String> = self.signals(b).into_iter().filter(|n| Some(n) == gate.as_ref()).collect();
                 (mine, 1)
             } else {
-                if !(self.inst(b).class == "connector" || self.size(b) <= SMALL) {
-                    continue;
-                }
+                // A connector or small part needs half its signals to go
+                // to the host; a larger IC also at least four.
                 let mine = self.signals(b);
-                let need = 1.max((mine.len() + 1) / 2);
+                let small = self.inst(b).class == "connector" || self.size(b) <= SMALL;
+                let need = (if small { 1 } else { 4 }).max((mine.len() + 1) / 2);
                 (mine, need)
             };
             let (mut best, mut share): (Option<String>, BTreeSet<String>) = (None, BTreeSet::new());
             for h in &boxes {
-                if h == b || host_of.contains_key(h) || self.size(h) <= self.size(b) {
+                let larger = (self.size(h), b) > (self.size(b), h);
+                if h == b || host_of.contains_key(h) || !larger {
                     continue;
                 }
                 let theirs = self.signals(h);
@@ -1247,7 +1442,10 @@ impl<'a> Auto<'a> {
             }
         }
         for name in &twos {
-            if !self.placed.contains(name) && !self.is_bank(name) {
+            if !self.placed.contains(name) && self.is_link(name) {
+                let cell = self.link(name);
+                cells.push(cell);
+            } else if !self.placed.contains(name) && !self.is_bank(name) {
                 let cell = self.orphan(name);
                 cells.push(cell);
             }
@@ -1273,9 +1471,6 @@ impl<'a> Auto<'a> {
             }
         }
         for cell in cells.iter_mut() {
-            if self.shaped.contains_key(&cell.name) {
-                continue;
-            }
             if let Some(k) = by_cell.iter().position(|(o, _)| *o == cell.name) {
                 let (_, names) = by_cell.remove(k);
                 let y1 = cell.y1;
@@ -1285,7 +1480,8 @@ impl<'a> Auto<'a> {
         loose.extend(by_cell.into_iter().flat_map(|(_, cs)| cs));
         if !loose.is_empty() {
             let mut rest = Cell::new("rails");
-            rest.title = Some("RAIL DECOUPLING".into());
+            let caps_only = loose.iter().all(|c| self.inst(c).class == "capacitor");
+            rest.title = Some(if caps_only { "RAIL DECOUPLING" } else { "ACROSS THE RAILS" }.into());
             let per = ((SHEET_W - 30) / 9) as usize;
             let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for c in &loose {
@@ -1541,12 +1737,11 @@ impl<'a> Auto<'a> {
     /// Shelf packing, one functional group after another: rows of cells, a
     /// new sheet when one is full or a new group starts.
     fn pack(&self, cells: &[Cell]) -> Vec<DrawnSheet> {
-        let mut sheets: Vec<(String, Vec<Placed>)> = Vec::new();
-        for (name, members) in self.groups(cells) {
+        let shelve = |name: &str, members: &[usize], max_h: i32, sheets: &mut Vec<(String, Vec<Placed>)>| {
             let mut cur: Vec<Placed> = Vec::new();
             let (mut x, mut y, mut row_h) = (8, 12, 0);
             let mut col: Option<(i32, i32, i32)> = None;
-            for k in members {
+            for &k in members {
                 let c = &cells[k];
                 let (w, h) = (c.x1 - c.x0 + 6, c.y1 - c.y0 + 8);
                 if let Some((cx, cy, cw)) = col {
@@ -1561,8 +1756,8 @@ impl<'a> Auto<'a> {
                 if x > 8 && x + w > SHEET_W {
                     (x, y, row_h) = (8, y + row_h + 4, 0);
                 }
-                if !cur.is_empty() && y + h > SHEET_H {
-                    sheets.push((name.clone(), std::mem::take(&mut cur)));
+                if !cur.is_empty() && y + h > max_h {
+                    sheets.push((name.to_string(), std::mem::take(&mut cur)));
                     (x, y, row_h) = (8, 12, 0);
                 }
                 cur.push(Placed { cell: k, ox: x - c.x0 + 3, oy: y - c.y0 + 5, px: x, py: y, w, h });
@@ -1571,7 +1766,27 @@ impl<'a> Auto<'a> {
                 row_h = row_h.max(h);
             }
             if !cur.is_empty() {
-                sheets.push((name, cur));
+                sheets.push((name.to_string(), cur));
+            }
+        };
+        let groups = self.groups(cells);
+        let mut sheets: Vec<(String, Vec<Placed>)> = Vec::new();
+        // A board that fits on one sheet is drawn on one sheet, named for
+        // its largest group.
+        if groups.len() > 1 {
+            let everything: Vec<usize> = groups.iter().flat_map(|(_, m)| m.iter().copied()).collect();
+            let weight = |m: &[usize]| m.iter().map(|k| cells[*k].parts.len()).sum::<usize>();
+            let lead = groups.iter().rev().max_by_key(|(_, m)| weight(m)).map(|(n, _)| n.clone()).unwrap_or_default();
+            // A small board may use a taller sheet to stay in one piece.
+            let small = weight(&everything) <= 40;
+            shelve(&lead, &everything, if small { SHEET_H + 50 } else { SHEET_H }, &mut sheets);
+            if sheets.len() > 1 {
+                sheets.clear();
+            }
+        }
+        if sheets.is_empty() {
+            for (name, members) in &groups {
+                shelve(name, members, SHEET_H, &mut sheets);
             }
         }
         let mut out: Vec<DrawnSheet> = Vec::new();
