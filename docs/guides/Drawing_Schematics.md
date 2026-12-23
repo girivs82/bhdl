@@ -107,12 +107,29 @@ work, into `tests/scratch/auto/`. Its rules:
   larger part sits at the end of that part's lanes and is wired straight
   across. A transistor driven by an IC pin sits at the end of that pin's
   lane.
+- A part between two pins of the same IC (a crystal, a boot capacitor)
+  stands between those pins' lanes.
+- Feedback around an op-amp (an input tied to the output, or parts from
+  the output back to an input) is drawn around the symbol.
 - Any other net that reaches another anchor ends in a named label.
+- Sheets follow function. Everything that makes or switches a supply rail
+  goes on power sheets, in the order the power flows and named after the
+  rails made there. Each large IC then gets a sheet with the parts that
+  share most signal nets with it.
+- A block of the board's own hierarchy with four or more parts in it gets
+  its own sheet. Inside a sheet, stages follow the signal from left to
+  right.
+- With more than one sheet, an Overview sheet comes first: every sheet as
+  a block, power sheets on the left, and one vertical track per shared
+  net. Past 16 shared signal nets it shows the supply rails only.
+
+It has been run over all 116 boards in `tests/circuits/realistic`: the 113
+that compile all verify.
 
 The result verifies and reads correctly pin by pin, but it does not show
-the board's structure the way a drawn layout does: there are no functional
-sheets, links between two large ICs are labels, and a part between two
-pins of the same IC (a boot capacitor) is a labelled spur. Use it as a
+the board's structure as well as a drawn layout does: links between two
+large ICs and nets that visit three or more parts are labels, and the
+overview is a bus diagram, not a signal-flow drawing. Use it as a
 starting point or a fallback, not as the finished drawing. It is a
 prototype in Python; the checker and renderer it relies on are the real
 ones.
