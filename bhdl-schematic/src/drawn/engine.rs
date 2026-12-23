@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::brief::NetView;
-use super::layout::{DrawnLayout, Pt};
+use super::layout::{DrawnLayout, PartPlace, Pt};
 use super::symbols::{self, Side, Symbol};
 
 pub type P = (i32, i32);
@@ -194,6 +194,46 @@ fn parse_dir(s: &str) -> Option<Dir> {
     })
 }
 
+/// `"U3.PD4@2,-1"` → (`"U3.PD4"`, [2, -1]).
+fn split_offset(r: &str) -> Result<(&str, [i32; 2]), String> {
+    let Some((name, off)) = r.split_once('@') else { return Ok((r, [0, 0])) };
+    let bad = || format!("\"{r}\": offset must be @dx,dy");
+    let (dx, dy) = off.split_once(',').ok_or_else(bad)?;
+    Ok((name, [dx.trim().parse().map_err(|_| bad())?, dy.trim().parse().map_err(|_| bad())?]))
+}
+
+/// Where a part or a stamp lands: a grid point (in its template's frame),
+/// or a pin already placed on this sheet, plus an offset.
+fn anchor(
+    at: &Pt,
+    origin: [i32; 2],
+    sheet: usize,
+    pin_at: &HashMap<(String, String), (usize, P)>,
+) -> Result<[i32; 2], String> {
+    match at {
+        Pt::Abs([x, y]) => Ok([x + origin[0], y + origin[1]]),
+        Pt::Ref(r) => {
+            let (name, off) = split_offset(r)?;
+            let (inst, pin) = name.rsplit_once('.').ok_or_else(|| format!("\"{r}\" is not instance.pin"))?;
+            match pin_at.get(&(inst.to_string(), pin.to_string())) {
+                Some((s, p)) if *s == sheet => Ok([p.0 + off[0], p.1 + off[1]]),
+                _ => Err(format!("anchor {name} is not a pin placed earlier on this sheet")),
+            }
+        }
+    }
+}
+
+/// Replace `$name` with the stamp's argument, longest name first.
+fn substitute(s: &str, args: &std::collections::BTreeMap<String, String>) -> String {
+    let mut keys: Vec<&String> = args.keys().collect();
+    keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    let mut out = s.to_string();
+    for k in keys {
+        out = out.replace(&format!("${k}"), &args[k]);
+    }
+    out
+}
+
 /// Resolve and verify. Never fails: every problem lands in the report, and
 /// whatever could be resolved is still returned so it can be drawn and looked at.
 pub fn resolve(layout: &DrawnLayout, view: &NetView) -> Resolved {
@@ -202,6 +242,9 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView) -> Resolved {
     // (instance, physical pin) → (sheet, point)
     let mut pin_at: HashMap<(String, String), (usize, P)> = HashMap::new();
     let mut placed: BTreeSet<String> = BTreeSet::new();
+
+    // Per sheet: wires and flags after template expansion.
+    let mut expanded: Vec<(Vec<Vec<Pt>>, Vec<super::layout::Flag>)> = Vec::new();
 
     // ── Pass 1: symbols ──
     for (si, ls) in layout.sheets.iter().enumerate() {
@@ -231,37 +274,97 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView) -> Resolved {
                 });
             }
         }
-        for place in &ls.parts {
-            let Some(inst) = view.instances.get(&place.inst) else {
-                report.errors.push(format!("sheet \"{}\": part \"{}\" is not in the netlist", ls.name, place.inst));
+        // Parts first, then template stamps (a stamp may anchor on a part's
+        // pin). Stamps contribute wires and flags to the sheet's own.
+        let mut wires = ls.wires.clone();
+        let mut flags = ls.flags.clone();
+        let mut todo: Vec<(PartPlace, [i32; 2])> = ls.parts.iter().map(|p| (p.clone(), [0, 0])).collect();
+        let mut pending_uses = ls.uses.iter();
+        loop {
+            for (place, origin) in todo.drain(..) {
+                let at = match anchor(&place.at, origin, si, &pin_at) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        report.errors.push(format!("sheet \"{}\": {}: {e}", ls.name, place.inst));
+                        continue;
+                    }
+                };
+                let Some(inst) = view.instances.get(&place.inst) else {
+                    report.errors.push(format!("sheet \"{}\": part \"{}\" is not in the netlist", ls.name, place.inst));
+                    continue;
+                };
+                let sym = match symbols::build(inst, &place, at) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        report.errors.push(format!("sheet \"{}\": {} ({}): {e}", ls.name, place.inst, inst.refdes));
+                        continue;
+                    }
+                };
+                for pin in &sym.pins {
+                    let nets: BTreeSet<_> = pin.names.iter().map(|n| inst.pins[n].net.clone()).collect();
+                    if nets.len() > 1 {
+                        report.errors.push(format!(
+                            "{}: pins {:?} are drawn as one pin but sit on different nets",
+                            place.inst, pin.names
+                        ));
+                    }
+                    for n in &pin.names {
+                        if pin_at.insert((place.inst.clone(), n.clone()), (si, (pin.at[0], pin.at[1]))).is_some() {
+                            report.errors.push(format!("{}.{n} is drawn twice", place.inst));
+                        }
+                    }
+                }
+                placed.insert(place.inst.clone());
+                let pi = sheet.parts.len();
+                part_texts(&mut sheet.texts, pi, inst, &place, &sym);
+                sheet.parts.push(RPart { inst: place.inst.clone(), sym });
+            }
+            let Some(u) = pending_uses.next() else { break };
+            let Some(t) = layout.templates.get(&u.template) else {
+                report.errors.push(format!("sheet \"{}\": no template named \"{}\"", ls.name, u.template));
                 continue;
             };
-            let sym = match symbols::build(inst, place) {
-                Ok(s) => s,
+            let origin = match anchor(&u.at, [0, 0], si, &pin_at) {
+                Ok(o) => o,
                 Err(e) => {
-                    report.errors.push(format!("sheet \"{}\": {} ({}): {e}", ls.name, place.inst, inst.refdes));
+                    report.errors.push(format!("sheet \"{}\": stamp of \"{}\": {e}", ls.name, u.template));
                     continue;
                 }
             };
-            for pin in &sym.pins {
-                let nets: BTreeSet<_> = pin.names.iter().map(|n| inst.pins[n].net.clone()).collect();
-                if nets.len() > 1 {
-                    report.errors.push(format!(
-                        "{}: pins {:?} are drawn as one pin but sit on different nets",
-                        place.inst, pin.names
-                    ));
+            let sub = |s: &str| substitute(s, &u.args);
+            let pt = |p: &Pt| match p {
+                Pt::Abs([x, y]) => Pt::Abs([x + origin[0], y + origin[1]]),
+                Pt::Ref(r) => {
+                    let r = sub(r);
+                    // Absolute row/column tokens live in the template's frame too.
+                    let shifted = |key: &str, off: i32| {
+                        r.strip_prefix(key).and_then(|v| v.parse::<i32>().ok()).map(|v| format!("{key}{}", v + off))
+                    };
+                    Pt::Ref(shifted("x=", origin[0]).or_else(|| shifted("y=", origin[1])).unwrap_or(r))
                 }
-                for n in &pin.names {
-                    if pin_at.insert((place.inst.clone(), n.clone()), (si, (pin.at[0], pin.at[1]))).is_some() {
-                        report.errors.push(format!("{}.{n} is drawn twice", place.inst));
-                    }
+            };
+            for p in &t.parts {
+                let mut p = p.clone();
+                p.inst = sub(&p.inst);
+                if let Pt::Ref(r) = &p.at {
+                    p.at = Pt::Ref(sub(r));
                 }
+                for v in p.map.values_mut() {
+                    *v = sub(v);
+                }
+                todo.push((p, origin));
             }
-            placed.insert(place.inst.clone());
-            let pi = sheet.parts.len();
-            part_texts(&mut sheet.texts, pi, inst, place, &sym);
-            sheet.parts.push(RPart { inst: place.inst.clone(), sym });
+            for w in &t.wires {
+                wires.push(w.iter().map(&pt).collect());
+            }
+            for f in &t.flags {
+                let mut f = f.clone();
+                f.at = pt(&f.at);
+                f.net = f.net.as_deref().map(&sub);
+                flags.push(f);
+            }
         }
+        expanded.push((wires, flags));
         sheets.push(sheet);
     }
 
@@ -270,16 +373,17 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView) -> Resolved {
         view.instances.get(inst).and_then(|i| i.pins.get(pin)).and_then(|p| p.net.clone())
     };
     let lookup_pin = |si: usize, r: &str, sheet_name: &str| -> Result<(P, String, String), String> {
-        let (inst, pin) = r.rsplit_once('.').ok_or_else(|| format!("\"{r}\" is not instance.pin"))?;
+        let (name, off) = split_offset(r)?;
+        let (inst, pin) = name.rsplit_once('.').ok_or_else(|| format!("\"{r}\" is not instance.pin"))?;
         match pin_at.get(&(inst.to_string(), pin.to_string())) {
-            Some((s, p)) if *s == si => Ok((*p, inst.to_string(), pin.to_string())),
+            Some((s, p)) if *s == si => Ok(((p.0 + off[0], p.1 + off[1]), inst.to_string(), pin.to_string())),
             Some(_) => Err(format!("{r} is drawn on another sheet than \"{sheet_name}\"")),
             None => Err(format!("{r} is not a drawn pin")),
         }
     };
     for (si, ls) in layout.sheets.iter().enumerate() {
         let mut segs: Vec<(P, P)> = Vec::new();
-        for (wi, wire) in ls.wires.iter().enumerate() {
+        for (wi, wire) in expanded[si].0.iter().enumerate() {
             let mut cur: Option<P> = None;
             for tok in wire {
                 let step: Result<(P, bool), String> = match tok {
@@ -323,10 +427,11 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView) -> Resolved {
             }
         }
         let mut flags = Vec::new();
-        for (fi, f) in ls.flags.iter().enumerate() {
+        for (fi, f) in expanded[si].1.iter().enumerate() {
             let at: Result<(P, Option<String>), String> = match &f.at {
                 Pt::Abs([x, y]) => Ok(((*x, *y), None)),
-                Pt::Ref(r) => lookup_pin(si, r, &ls.name).map(|(p, inst, pin)| (p, pin_net(&inst, &pin))),
+                Pt::Ref(r) => lookup_pin(si, r, &ls.name)
+                    .map(|(p, inst, pin)| (p, if r.contains('@') { None } else { pin_net(&inst, &pin) })),
             };
             let (p, pin_net_name) = match at {
                 Ok(v) => v,
@@ -588,7 +693,7 @@ fn part_texts(
     texts: &mut Vec<RText>,
     owner: usize,
     inst: &super::brief::InstView,
-    place: &super::layout::PartPlace,
+    place: &PartPlace,
     sym: &Symbol,
 ) {
     let b = [sym.body[0] * G, sym.body[1] * G, sym.body[2] * G, sym.body[3] * G];

@@ -375,7 +375,7 @@ fn xf(p: [f64; 2], rot: i32, flip: bool) -> [f64; 2] {
 }
 
 /// Build a part's symbol in WORLD grid coordinates.
-pub fn build(inst: &InstView, place: &PartPlace) -> Result<Symbol, String> {
+pub fn build(inst: &InstView, place: &PartPlace, at: [i32; 2]) -> Result<Symbol, String> {
     if place.rot % 90 != 0 {
         return Err(format!("rot must be a multiple of 90, got {}", place.rot));
     }
@@ -401,7 +401,7 @@ pub fn build(inst: &InstView, place: &PartPlace) -> Result<Symbol, String> {
             (Symbol { kind: k.to_string(), prims, pins, body, is_box: false, glyphs: Vec::new() }, place.rot, place.flip)
         }
     };
-    let (ox, oy) = (place.at[0] as f64, place.at[1] as f64);
+    let (ox, oy) = (at[0] as f64, at[1] as f64);
     let w = |p: [f64; 2]| {
         let q = xf(p, rot, flip);
         [q[0] + ox, q[1] + oy]

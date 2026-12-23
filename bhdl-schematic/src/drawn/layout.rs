@@ -8,16 +8,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrawnLayout {
     pub version: u32,
     /// Display-only aliases for net labels (`auto_U4_PB0` → `IO8`).
     /// Verification always uses the real net names.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub net_names: BTreeMap<String, String>,
+    /// Repeated circuits, drawn once and stamped with [`Use`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub templates: BTreeMap<String, Template>,
     pub sheets: Vec<DrawnSheet>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrawnSheet {
     pub name: String,
     /// Sheet size in grid units (A4 landscape ≈ 234 × 165, A3 ≈ 330 × 234).
@@ -26,6 +31,9 @@ pub struct DrawnSheet {
     pub boxes: Vec<GroupBox>,
     #[serde(default)]
     pub parts: Vec<PartPlace>,
+    /// Template stamps, placed after this sheet's own parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<Use>,
     /// Polylines. See [`Pt`] for the point grammar.
     #[serde(default)]
     pub wires: Vec<Vec<Pt>>,
@@ -35,21 +43,52 @@ pub struct DrawnSheet {
     pub notes: Vec<Note>,
 }
 
+/// A circuit fragment in its own coordinate frame. Every `$name` in an
+/// instance, pin or net string is replaced by the stamp's argument, and
+/// every absolute coordinate is offset by the stamp's `at` — so three
+/// phases, eight LEDs or twenty decoupling caps are drawn identically.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Template {
+    #[serde(default)]
+    pub parts: Vec<PartPlace>,
+    #[serde(default)]
+    pub wires: Vec<Vec<Pt>>,
+    #[serde(default)]
+    pub flags: Vec<Flag>,
+}
+
+/// One stamp of a template.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Use {
+    pub template: String,
+    /// Where the template's origin lands: a grid point, or a pin
+    /// (`"U3.PD4"`, `"U3.PD4@2,0"`) so the block follows the part it serves.
+    pub at: Pt,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, String>,
+}
+
 /// A titled dashed region — the functional partition a reader sees first.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupBox {
     pub title: String,
     /// x0, y0, x1, y1
     pub rect: [i32; 4],
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PartPlace {
     /// Netlist instance name (the BHDL handle — stable across refdes changes).
     pub inst: String,
     /// Two-pin and discrete symbols: the centre. Box symbols: the body's
     /// top-left corner. Op-amp: the point midway between the two inputs.
-    pub at: [i32; 2],
+    /// `at` may also be a pin placed earlier on the sheet, optionally
+    /// offset (`"U3.UCAP@-8,3"`).
+    pub at: Pt,
     /// 0 | 90 | 180 | 270, clockwise. For a two-pin part: 0 puts the first
     /// pin left, 90 puts it on top.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -86,6 +125,7 @@ pub struct PartPlace {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SidePins {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<String>,
@@ -101,6 +141,7 @@ pub struct SidePins {
 ///
 /// * `[x, y]` — absolute grid point;
 /// * `"R1.2"` — a pin (`instance.pin`), wherever the symbol put it;
+/// * `"R1.2@4,-2"` — a point offset from a pin by (dx, dy);
 /// * `"x=40"`, `"y=12"` — move to that column / row, keeping the other axis;
 /// * `"dx=5"`, `"dy=-3"` — relative move.
 ///
@@ -117,6 +158,7 @@ pub enum Pt {
 /// A net label or power symbol. Same-named flags are connected by name —
 /// this is how a net leaves a wire and how sheets talk to each other.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Flag {
     /// A pin (`"C6.2"`) or an absolute point that a wire touches.
     pub at: Pt,
@@ -136,6 +178,7 @@ pub struct Flag {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Note {
     pub text: String,
     pub at: [i32; 2],

@@ -67,3 +67,24 @@ fn miswired_layout_is_rejected() {
     let svg = std::fs::read_to_string(dir.join("uno_2.svg")).unwrap();
     assert!(svg.contains("NOT VERIFIED"));
 }
+
+#[test]
+fn template_stamp_that_does_not_fit_is_rejected() {
+    // Stamp the TX LED row with the RX LED: the row's wire then joins two nets.
+    let bad = layout().replace(r#""led": "LED_TX""#, r#""led": "LED_RX""#);
+    assert_ne!(bad, layout(), "fixture stamp not found");
+    let (dir, board) = stage("bhdl_drawn_stamp", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok, "a stamp with the wrong part must fail");
+    assert!(log.contains("LED_RX") && log.contains("LED_TX"), "{log}");
+}
+
+#[test]
+fn misspelt_layout_key_is_rejected() {
+    let bad = layout().replacen(r#""rot": 90"#, r#""rotation": 90"#, 1);
+    assert_ne!(bad, layout());
+    let (dir, board) = stage("bhdl_drawn_typo", &bad);
+    let (ok, log) = run(&dir, &board);
+    assert!(!ok);
+    assert!(log.contains("unknown field"), "{log}");
+}

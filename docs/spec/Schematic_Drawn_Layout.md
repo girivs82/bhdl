@@ -117,6 +117,36 @@ first. At a pin the net is known; at a point give `net`. `style` is
 `gnd | pwr | label | port` (default from the net's class) and `dir` is
 `up | down | left | right`.
 
+**Relative placement.** Any `at` (and any wire or flag point) may be a pin
+with an offset, `"U3.UCAP@-8,3"`, so a block follows the part it serves
+when that part moves. A part can anchor on any pin placed before it.
+
+**Templates.** A repeated circuit is drawn once, in its own frame, and
+stamped:
+
+```jsonc
+"templates": {
+  "led_row": {
+    "parts": [ { "inst": "$r",   "at": [12, 0], "rot": 180 },
+               { "inst": "$led", "at": [24, 0], "rot": 180, "flip": true } ],
+    "wires": [ [[0, 0], "$r.2"], ["$r.1", "$led.K"] ]
+  }
+},
+"sheets": [{ "uses": [
+  { "template": "led_row", "at": "U3.PD4", "args": { "r": "R_rx2", "led": "LED_RX" } },
+  { "template": "led_row", "at": "U3.PD5", "args": { "r": "R_tx2", "led": "LED_TX" } }
+] }]
+```
+
+`$name` is replaced in instance, pin and net strings; absolute coordinates
+(and `x=` / `y=` wire tokens) are offset by the stamp's `at`. Stamps are
+placed after the sheet's own parts, in order. A stamp is verified like
+hand-placed ink — a template that fits one instance and not another fails
+on the one it does not fit.
+
+Unknown keys in a layout file are rejected, so a misspelt field cannot
+silently draw nothing.
+
 ## 5. Not done yet
 
 * **Stale layouts.** When the board changes after the layout was written,
@@ -124,8 +154,8 @@ first. At a pin the net is known; at a point give `net`. `style` is
   what still verifies and put new parts in a flagged strip — plus a
   hand-off to the agent to redraw only the affected block.
 * **Symbol library** is small; anything unknown is a box.
-* **Templates.** Repeated circuits are written out per instance; a layout
-  should be able to define a block once and stamp it.
+* **Root sheet.** Sheets are flat and joined by labels; there is no
+  top-level block diagram with sheet pins yet.
 * **KiCad export.** The resolved geometry (parts, pin points, segments,
   labels) maps directly onto `.kicad_sch`; `kicad-cli sch erc` would then
   be a second, independent check.
