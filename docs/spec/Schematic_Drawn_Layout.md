@@ -79,6 +79,13 @@ same way. `--save-layout <file>` writes that layout out as a starting point
 for an author; `--auto-layout` ignores an existing layout file. The rules
 are listed in `docs/guides/Drawing_Schematics.md`.
 
+The automatic layout takes its judgement calls from an optional hints file
+(`<board>.bhdl.hints.json` or `--hints`): sheet grouping and order, pin
+sides, supply nets, decoupling owners, net names (`drawn::hints`).
+`--hints-prompt <file>` writes the request to give a language model for
+one. Hints never carry geometry, and what does not fit the board is
+ignored with a warning.
+
 The intended author is a coding agent run on demand (it can read the
 brief, write the file, run step 3 and look at the result), not an API call
 from inside the compiler.

@@ -183,6 +183,50 @@ spots:
 
 Use it as a starting point or a fallback, not as the finished drawing.
 
+## Hints: the judgement calls, without the drawing
+
+The automatic layout cannot know what a circuit is for. A hints file tells
+it, and nothing else: no coordinates, no wires.
+
+```json
+{
+  "sheets": [ { "title": "555 blinker, gated LED", "parts": ["J1", "blinker_timer", "gate"] } ],
+  "sides": { "U1.RESET": "left" },
+  "rails": ["VCC_5V"],
+  "grounds": ["AGND"],
+  "decouples": { "c_555": "blinker_timer" },
+  "names": { "auto_blinker_OUT": "BLINK" }
+}
+```
+
+- `sheets`: the sheets in order, and on each its main parts (ICs,
+  connectors, transistors) left to right. Parts not named keep the sheets
+  the rules give them.
+- `sides`: the side of its IC a pin is drawn on.
+- `rails`, `grounds`: nets to draw with a supply or ground symbol.
+- `decouples`: the part a capacitor is drawn with.
+- `names`: the name a net is shown under.
+
+Parts are named by instance or by reference designator. Every key is
+optional. `<board>.bhdl.hints.json` beside the board is picked up by
+itself; `--hints <file>` names another.
+
+The layout still draws by rule and the checker still proves the result, so
+a hint can make a drawing read better or worse but cannot make it wrong.
+Anything in the file that does not fit the board is reported and ignored.
+
+That makes the file small enough for a language model to write, including
+a small one run locally:
+
+```sh
+bhdl board.bhdl visualize --auto-layout --hints-prompt prompt.txt   # the request: format, board, what the rules chose
+ollama run <model> < prompt.txt > board.bhdl.hints.json              # any model, any runner
+bhdl board.bhdl visualize -o board.html                              # drawn with the hints, checked
+```
+
+The answer may be wrapped in prose or a code fence; the outermost `{ … }`
+is read. BHDL does not call a model itself.
+
 ## When the board changes
 
 The layout names parts and pins. After an edit to the board, run `draw.sh`

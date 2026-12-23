@@ -434,3 +434,48 @@ fn a_capacitor_placed_near_a_part_is_drawn_with_that_part() {
     assert!(cap["at"].as_str().map(|at| at.starts_with("reg_u.")).unwrap_or(false), "C_DECOUP_1 at {}", cap["at"]);
     assert!(rect_of("DISTRIBUTED DECOUPLING").is_some(), "distributed capacitors keep a bank of their own");
 }
+
+#[test]
+fn hints_steer_the_automatic_layout_and_bad_ones_are_ignored() {
+    let dir = std::env::temp_dir().join("bhdl_drawn_hints_files");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hints = dir.join("hints.json");
+    // As a model would answer: prose around the JSON, one name that is not on the board.
+    std::fs::write(
+        &hints,
+        r#"Here you go:
+```json
+{ "sheets": [ { "title": "555 blinker, gated LED", "parts": ["J1", "blinker_timer", "blinker", "gate"] } ],
+  "decouples": { "c_555": "blinker_timer", "c_gate": "gate", "c_bulk": "J1" },
+  "names": { "auto_blinker_OUT": "BLINK" },
+  "sides": { "nope.X": "left" } }
+```"#,
+    )
+    .unwrap();
+    let (saved, prompt) = (dir.join("saved.sch.json"), dir.join("prompt.txt"));
+    let (out, ok, log) = draw_without_layout(
+        "bhdl_drawn_hints",
+        "test_ne555_blink.bhdl",
+        &["--hints", hints.to_str().unwrap(), "--save-layout", saved.to_str().unwrap(), "--hints-prompt", prompt.to_str().unwrap()],
+    );
+    assert!(ok, "{log}");
+    assert!(log.contains("(1 ignored)"), "{log}");
+    assert!(log.contains("hint ignored: sides: no pin \"nope.X\" on the board"), "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist — 14/14 parts"), "{log}");
+    let svg = std::fs::read_to_string(out.join("auto_1.svg")).unwrap();
+    assert!(svg.contains("555 blinker, gated LED"));
+    assert!(svg.contains("BLINK"));
+    let layout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    let sheet = &layout["sheets"][0];
+    // Every capacitor has an owner now: no shared bank is left.
+    assert!(sheet["boxes"].as_array().unwrap().iter().all(|b| b["title"] != "RAIL DECOUPLING"));
+    // Sheet order follows the hint: the connector, then the timer, then the gate.
+    let x_of = |inst: &str| sheet["parts"].as_array().unwrap().iter().find(|p| p["inst"] == inst).unwrap()["at"][0].as_i64().unwrap();
+    assert!(x_of("J1") < x_of("blinker_timer") && x_of("blinker_timer") < x_of("gate"));
+    // The prompt gives a model the format and the board.
+    let text = std::fs::read_to_string(&prompt).unwrap();
+    for needle in ["\"sheets\"", "MAIN PARTS", "blinker_timer (U2", "SMALL PARTS", "WHAT THE PROGRAM DRAWS WITHOUT HINTS"] {
+        assert!(text.contains(needle), "prompt should contain {needle}");
+    }
+}

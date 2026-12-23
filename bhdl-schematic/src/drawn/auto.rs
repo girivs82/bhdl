@@ -46,6 +46,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::brief::{InstView, NetView, ShapeView};
+use super::hints::Applied;
 use super::layout::{BlockPlace, DrawnLayout, DrawnSheet, Flag, GroupBox, Note, PartPlace, Pt, SidePins};
 
 /// Packing limits, grid units.
@@ -66,10 +67,22 @@ const LANE_PART: [&str; 17] = [
 const RAIL_TAIL: usize = 6;
 const SERIES_POWER: [&str; 3] = ["inductor", "ferrite_bead", "fuse"];
 
+/// True for a part drawn as a two-terminal symbol along a wire; any other
+/// part is a box or a symbol that a sheet is arranged around.
+pub(crate) fn is_lane_part(inst: &InstView) -> bool {
+    inst.pins.len() == 2 && LANE_PART.contains(&inst.class.replace('-', "_").as_str())
+}
+
 /// Lay a board out from its brief. The brief's instances must carry their
 /// `shapes` (see [`super::symbols::shapes_of`]).
 pub fn auto_layout(view: &NetView) -> DrawnLayout {
-    let mut auto = Auto::new(view);
+    auto_layout_with(view, &Applied::default())
+}
+
+/// Lay a board out by rule, taking the judgement calls from `hints`
+/// (see [`super::hints`]). The result is checked like any other layout.
+pub fn auto_layout_with(view: &NetView, hints: &Applied) -> DrawnLayout {
+    let mut auto = Auto::new(view, hints);
     let mut sheets = auto.run();
     // The engine draws a supply or ground symbol by the net's declared
     // class; an implied supply has to ask for it.
@@ -304,6 +317,7 @@ struct Placed {
 
 struct Auto<'a> {
     view: &'a NetView,
+    hints: &'a Applied,
     rail: BTreeSet<String>,
     placed: BTreeSet<String>,
     owned: BTreeSet<String>,
@@ -323,7 +337,7 @@ struct Auto<'a> {
 }
 
 impl<'a> Auto<'a> {
-    fn new(view: &'a NetView) -> Self {
+    fn new(view: &'a NetView, hints: &'a Applied) -> Self {
         let mut rail: BTreeSet<String> =
             view.nets.iter().filter(|(_, v)| v.class == "power" || v.class == "ground").map(|(n, _)| n.clone()).collect();
         // A net is a supply, declared or not, when every IC pin on it is a
@@ -346,6 +360,14 @@ impl<'a> Auto<'a> {
             }
         }
         let mut implied: BTreeMap<String, bool> = BTreeMap::new();
+        for (nets, ground) in [(&hints.rails, false), (&hints.grounds, true)] {
+            for net in nets {
+                if !rail.contains(net) {
+                    implied.insert(net.clone(), ground);
+                    rail.insert(net.clone());
+                }
+            }
+        }
         for (net, pins) in ic_pins {
             let ground = pins.iter().all(|(p, d)| *d == "ground" || is_ground_pin(p));
             let supply = pins.iter().all(|(p, d)| *d == "power" || is_supply_pin(p));
@@ -365,11 +387,17 @@ impl<'a> Auto<'a> {
                 }
             }
         }
+        for (net, shown) in &hints.names {
+            if !taken.contains(shown) || alias.get(net) == Some(shown) {
+                alias.insert(net.clone(), shown.clone());
+                taken.insert(shown.clone());
+            }
+        }
         let mut two = BTreeMap::new();
         for (name, inst) in &view.instances {
             // Only a two-terminal component is a part in a lane; a two-pin
             // connector or IC is a box.
-            if inst.pins.len() != 2 || !LANE_PART.contains(&inst.class.replace('-', "_").as_str()) {
+            if !is_lane_part(inst) {
                 continue;
             }
             let mut pins: Vec<(String, Option<String>)> = inst.pins.iter().map(|(p, v)| (p.clone(), v.net.clone())).collect();
@@ -394,6 +422,7 @@ impl<'a> Auto<'a> {
         }
         Auto {
             view,
+            hints,
             rail,
             placed: BTreeSet::new(),
             owned: BTreeSet::new(),
@@ -801,6 +830,12 @@ impl<'a> Auto<'a> {
                     bottom.push(k);
                 } else if rail && !connector {
                     top.push(k);
+                } else {
+                    right.push(k);
+                }
+            } else if let Some(side) = e.names.iter().find_map(|p| self.hints.sides.get(&(name.to_string(), p.clone()))) {
+                if *side < 0 {
+                    left.push(k);
                 } else {
                     right.push(k);
                 }
@@ -1337,7 +1372,8 @@ impl<'a> Auto<'a> {
             // What the board says outright comes first: the part the
             // capacitor was placed for, or the largest piece of it when it
             // is a block that expanded into several parts.
-            let told = view.instances[c].decouples.as_ref().and_then(|d| {
+            let hinted = self.hints.decouples.get(c).filter(|o| anchors.contains(*o)).cloned();
+            let told = hinted.or_else(|| view.instances[c].decouples.as_ref().and_then(|d| {
                 if anchors.contains(d) {
                     return Some(d.clone());
                 }
@@ -1347,9 +1383,9 @@ impl<'a> Auto<'a> {
                     .filter(|a| view.instances[*a].parent.as_ref() == Some(d) || a.starts_with(&prefix))
                     .max_by_key(|a| (self.size(a), std::cmp::Reverse((*a).clone())))
                     .cloned()
-            });
+            }));
             // Capacitors the board spreads over a rail belong to no part.
-            if view.instances[c].hints.get("placement").map(String::as_str) == Some("distributed") {
+            if told.is_none() && view.instances[c].hints.get("placement").map(String::as_str) == Some("distributed") {
                 continue;
             }
             // Else the part it sits inside, else the only IC on its rail.
@@ -1790,11 +1826,39 @@ impl<'a> Auto<'a> {
                 sheets.push((name.to_string(), cur));
             }
         };
-        let groups = self.groups(cells);
+        let mut groups = self.groups(cells);
+        // Hinted sheets come first, as given; what they leave out keeps
+        // the grouping the rules made.
+        let mut titles: BTreeMap<String, String> = BTreeMap::new();
+        if !self.hints.sheets.is_empty() {
+            let mut used: BTreeSet<usize> = BTreeSet::new();
+            let mut hinted: Vec<(String, Vec<usize>)> = Vec::new();
+            for (k, (title, parts)) in self.hints.sheets.iter().enumerate() {
+                let mut members: Vec<usize> = Vec::new();
+                for inst in parts {
+                    for (ci, c) in cells.iter().enumerate() {
+                        if c.parts.iter().any(|p| &p.inst == inst) && used.insert(ci) {
+                            members.push(ci);
+                        }
+                    }
+                }
+                if !members.is_empty() {
+                    let key = format!("hint:{k}");
+                    titles.insert(key.clone(), title.clone());
+                    hinted.push((key, members));
+                }
+            }
+            for g in groups.iter_mut() {
+                g.1.retain(|k| !used.contains(k));
+            }
+            groups.retain(|g| !g.1.is_empty());
+            hinted.extend(groups);
+            groups = hinted;
+        }
         let mut sheets: Vec<(String, Vec<Placed>)> = Vec::new();
         // A board that fits on one sheet is drawn on one sheet, named for
         // its largest group.
-        if groups.len() > 1 {
+        if groups.len() > 1 && titles.is_empty() {
             let everything: Vec<usize> = groups.iter().flat_map(|(_, m)| m.iter().copied()).collect();
             let weight = |m: &[usize]| m.iter().map(|k| cells[*k].parts.len()).sum::<usize>();
             let lead = groups.iter().rev().max_by_key(|(_, m)| weight(m)).map(|(n, _)| n.clone()).unwrap_or_default();
@@ -1823,7 +1887,11 @@ impl<'a> Auto<'a> {
             let width = placed.iter().map(|p| p.px + p.w).max().unwrap_or(0) + 8;
             let height = placed.iter().map(|p| p.py + p.h).max().unwrap_or(0) + 16;
             let members: Vec<&Cell> = placed.iter().map(|p| &cells[p.cell]).collect();
-            let mut title = self.group_title(name, &members, nth);
+            let mut title = match titles.get(name) {
+                Some(t) if nth > 1 => format!("{t} ({nth})"),
+                Some(t) => t.clone(),
+                None => self.group_title(name, &members, nth),
+            };
             while names.contains(&title) {
                 title.push_str(" ·");
             }
@@ -1850,7 +1918,7 @@ impl<'a> Auto<'a> {
                 sheet.wires.extend(shifted.wires);
                 sheet.flags.extend(shifted.flags);
             }
-            power.push(name == "power");
+            power.push(name == "power" || titles.get(name).map(|t| t.to_lowercase().contains("power")).unwrap_or(false));
             out.push(sheet);
         }
         let mut all = self.overview(&out, &power);
