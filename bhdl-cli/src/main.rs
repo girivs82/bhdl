@@ -4994,6 +4994,7 @@ fn run_drawn(
             println!("    {} hints prompt: {}", "→".cyan(), path.display());
         }
         let layout = bhdl_schematic::drawn::auto_layout_with(&view, &applied);
+        let layout = bhdl_schematic::drawn::join_neighbours(layout, &view, &library);
         if let Some(path) = &opts.save_layout {
             fs::write(path, serde_json::to_string_pretty(&layout)?)?;
             println!("    {} layout saved: {}", "→".cyan(), path.display());

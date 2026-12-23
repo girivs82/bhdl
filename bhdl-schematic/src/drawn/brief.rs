@@ -12,6 +12,19 @@ pub struct NetView {
     pub board: String,
     pub instances: BTreeMap<String, InstView>,
     pub nets: BTreeMap<String, NetInfo>,
+    /// Instances that are not parts: of an entity declared `as design`, or
+    /// one whose every pin is virtual. They are drawn as the parts inside
+    /// them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocks: BTreeMap<String, BlockView>,
+}
+
+/// A block of the board's hierarchy that is not itself a part.
+#[derive(Debug, Clone, Serialize)]
+pub struct BlockView {
+    pub entity: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,15 +139,25 @@ pub fn net_view(netlist: &Netlist, board: &str) -> NetView {
     }
 
     let mut instances = BTreeMap::new();
+    let mut blocks = BTreeMap::new();
     for (iid, inst) in &netlist.instances {
         let module = netlist.modules.get(inst.definition);
         // A phantom (a definition standing in for itself) is not a part, and
         // neither is a design-block wrapper: its silicon and support parts
         // are instances of their own, on the same nets.
         if module
-            .map(|m| m.name == inst.name || m.kind == bhdl_netlist::types::ModuleKind::DesignBlock)
+            .map(|m| {
+                m.name == inst.name
+                    || m.kind == bhdl_netlist::types::ModuleKind::DesignBlock
+                    // Every pin virtual: a composition parent, which owns
+                    // no copper (the rule ERC and place-and-route use).
+                    || (!m.pins.is_empty() && m.pins.iter().all(|pid| netlist.pins.get(*pid).map_or(true, |p| p.is_virtual)))
+            })
             .unwrap_or(false)
         {
+            if let Some(m) = module.filter(|m| m.name != inst.name) {
+                blocks.insert(inst.name.clone(), BlockView { entity: m.name.clone(), value: crate::v4::svg::value_of(netlist, &inst.name) });
+            }
             continue;
         }
         let mut pins = BTreeMap::new();
@@ -194,5 +217,5 @@ pub fn net_view(netlist: &Netlist, board: &str) -> NetView {
         }
     }
     nets.retain(|_, n| !n.pins.is_empty());
-    NetView { board: board.to_string(), instances, nets }
+    NetView { board: board.to_string(), instances, nets, blocks }
 }

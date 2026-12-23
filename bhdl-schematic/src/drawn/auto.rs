@@ -1859,7 +1859,39 @@ impl<'a> Auto<'a> {
         // A board that fits on one sheet is drawn on one sheet, named for
         // its largest group.
         if groups.len() > 1 && titles.is_empty() {
-            let everything: Vec<usize> = groups.iter().flat_map(|(_, m)| m.iter().copied()).collect();
+            // Groups in the order the signals flow, so that what one drives
+            // stands to the left of what takes it.
+            // Many parts declare every pin `inout`, so anything that is
+            // not an input may be what drives a net.
+            let nets_of = |m: &[usize], input: bool| -> BTreeSet<&String> {
+                m.iter()
+                    .flat_map(|k| cells[*k].parts.iter())
+                    .filter_map(|p| self.view.instances.get(&p.inst))
+                    .flat_map(|i| i.pins.values())
+                    .filter(|v| (v.dir == "in") == input)
+                    .filter_map(|v| v.net.as_ref())
+                    .filter(|n| !self.is_rail(n))
+                    .collect()
+            };
+            let gives: Vec<BTreeSet<&String>> = groups.iter().map(|(_, m)| nets_of(m, false)).collect();
+            let takes: Vec<BTreeSet<&String>> = groups.iter().map(|(_, m)| nets_of(m, true)).collect();
+            fn rank(g: usize, gives: &[BTreeSet<&String>], takes: &[BTreeSet<&String>], seen: &mut Vec<usize>) -> usize {
+                seen.push(g);
+                let mut deepest = 0;
+                for o in 0..gives.len() {
+                    if !seen.contains(&o) && gives[o].iter().any(|n| takes[g].contains(n)) {
+                        deepest = deepest.max(rank(o, gives, takes, seen));
+                    }
+                }
+                seen.pop();
+                1 + deepest
+            }
+            let mut ordered: Vec<usize> = (0..groups.len()).collect();
+            if groups.len() <= 12 {
+                let ranks: Vec<usize> = (0..groups.len()).map(|g| rank(g, &gives, &takes, &mut Vec::new())).collect();
+                ordered.sort_by_key(|g| (groups[*g].0 != "power", ranks[*g], *g));
+            }
+            let everything: Vec<usize> = ordered.iter().flat_map(|g| groups[*g].1.iter().copied()).collect();
             let weight = |m: &[usize]| m.iter().map(|k| cells[*k].parts.len()).sum::<usize>();
             let lead = groups.iter().rev().max_by_key(|(_, m)| weight(m)).map(|(n, _)| n.clone()).unwrap_or_default();
             // A small board may use a taller sheet to stay in one piece.

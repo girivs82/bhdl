@@ -446,7 +446,7 @@ fn hints_steer_the_automatic_layout_and_bad_ones_are_ignored() {
         &hints,
         r#"Here you go:
 ```json
-{ "sheets": [ { "title": "555 blinker, gated LED", "parts": ["J1", "blinker_timer", "blinker", "gate"] } ],
+{ "sheets": [ { "title": "555 blinker, gated LED", "parts": ["J1", "blinker_timer", "gate"] } ],
   "decouples": { "c_555": "blinker_timer", "c_gate": "gate", "c_bulk": "J1" },
   "names": { "auto_blinker_OUT": "BLINK" },
   "sides": { "nope.X": "left" } }
@@ -462,11 +462,11 @@ fn hints_steer_the_automatic_layout_and_bad_ones_are_ignored() {
     assert!(ok, "{log}");
     assert!(log.contains("(1 ignored)"), "{log}");
     assert!(log.contains("hint ignored: sides: no pin \"nope.X\" on the board"), "{log}");
-    assert!(log.contains("connectivity VERIFIED against netlist — 14/14 parts"), "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist — 13/13 parts"), "{log}");
     let svg = std::fs::read_to_string(out.join("auto_1.svg")).unwrap();
     assert!(svg.contains("555 blinker, gated LED"));
-    assert!(svg.contains("BLINK"));
     let layout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    assert_eq!(layout["net_names"]["auto_blinker_OUT"], "BLINK");
     let sheet = &layout["sheets"][0];
     // Every capacitor has an owner now: no shared bank is left.
     assert!(sheet["boxes"].as_array().unwrap().iter().all(|b| b["title"] != "RAIL DECOUPLING"));
@@ -478,4 +478,29 @@ fn hints_steer_the_automatic_layout_and_bad_ones_are_ignored() {
     for needle in ["\"sheets\"", "MAIN PARTS", "blinker_timer (U2", "SMALL PARTS", "WHAT THE PROGRAM DRAWS WITHOUT HINTS"] {
         assert!(text.contains(needle), "prompt should contain {needle}");
     }
+}
+
+#[test]
+fn a_block_is_drawn_as_its_parts_and_a_net_between_two_groups_as_a_wire() {
+    let dir = std::env::temp_dir().join("bhdl_drawn_block_files");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (saved, brief) = (dir.join("saved.sch.json"), dir.join("brief.json"));
+    let (_, ok, log) = draw_without_layout(
+        "bhdl_drawn_block",
+        "test_ne555_blink.bhdl",
+        &["--save-layout", saved.to_str().unwrap(), "--brief", brief.to_str().unwrap()],
+    );
+    assert!(ok, "{log}");
+    // NE555Astable is a design block: the timer and its parts are drawn, not the block.
+    let brief: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&brief).unwrap()).unwrap();
+    assert!(brief["instances"].get("blinker").is_none());
+    assert_eq!(brief["blocks"]["blinker"]["entity"], "NE555Astable");
+    let layout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    let sheet = &layout["sheets"][0];
+    assert!(sheet["parts"].as_array().unwrap().iter().all(|p| p["inst"] != "blinker"));
+    // The timer's output reaches the gate by a wire: no name is needed for it.
+    assert!(sheet["flags"].as_array().unwrap().iter().all(|f| f["net"] != "auto_blinker_OUT"));
+    let x_of = |inst: &str| sheet["parts"].as_array().unwrap().iter().find(|p| p["inst"] == inst).unwrap()["at"][0].as_i64().unwrap();
+    assert!(x_of("blinker_timer") < x_of("gate"), "what drives a net stands left of what takes it");
 }

@@ -183,6 +183,20 @@ spots:
 
 Use it as a starting point or a fallback, not as the finished drawing.
 
+## Blocks, and wires between groups
+
+A block of the board's hierarchy is drawn as the parts inside it, not as a
+part of its own: an entity declared `as design`, or one whose every pin is
+`virtual` (the rule ERC and place-and-route use). The brief lists these
+under `blocks`. An entity with an `expansion` that is neither is still
+taken for a part and drawn beside its own contents; declare it `as design`.
+
+On a sheet the groups stand in the order the signals flow, and a net that
+only joins two neighbouring groups is drawn as a wire between them instead
+of two names (`drawn::join`). Every such wire is tried against the checker
+and kept only when the sheet still matches the netlist with no new
+warning or crossing.
+
 ## Hints: the judgement calls, without the drawing
 
 The automatic layout cannot know what a circuit is for. A hints file tells
