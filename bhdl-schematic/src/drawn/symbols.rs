@@ -482,7 +482,7 @@ fn xf(p: [f64; 2], rot: i32, flip: bool) -> [f64; 2] {
 /// its symbol, or one for the whole part. This is what the layout brief
 /// tells an author (or a layout program) about where the pins will be.
 pub fn shapes_of(name: &str, inst: &InstView, lib: &SymbolLibrary) -> Vec<super::brief::ShapeView> {
-    if inst.pins.len() < 3 {
+    if inst.pins.len() < 2 {
         return Vec::new();
     }
     let units: Vec<Option<String>> = match lib.symbol_for(&inst.entity) {

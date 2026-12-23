@@ -225,6 +225,16 @@ fn split_offset(r: &str) -> Result<(&str, [i32; 2]), String> {
 
 /// Where a part or a stamp lands: a grid point (in its template's frame),
 /// or a pin already placed on this sheet, plus an offset.
+/// Split `instance.pin`. Both names may hold dots (a sheet called "3.3V",
+/// an interface pin called "q.V"), so the split is the one that names a
+/// drawn pin; without one, the last dot.
+fn split_pin<'a>(name: &'a str, pin_at: &HashMap<(String, String), (usize, P)>) -> Option<(&'a str, &'a str)> {
+    name.match_indices('.')
+        .map(|(i, _)| (&name[..i], &name[i + 1..]))
+        .find(|(inst, pin)| pin_at.contains_key(&(inst.to_string(), pin.to_string())))
+        .or_else(|| name.rsplit_once('.'))
+}
+
 fn anchor(
     at: &Pt,
     origin: [i32; 2],
@@ -235,7 +245,7 @@ fn anchor(
         Pt::Abs([x, y]) => Ok([x + origin[0], y + origin[1]]),
         Pt::Ref(r) => {
             let (name, off) = split_offset(r)?;
-            let (inst, pin) = name.rsplit_once('.').ok_or_else(|| format!("\"{r}\" is not instance.pin"))?;
+            let (inst, pin) = split_pin(name, pin_at).ok_or_else(|| format!("\"{r}\" is not instance.pin"))?;
             match pin_at.get(&(inst.to_string(), pin.to_string())) {
                 Some((s, p)) if *s == sheet => Ok([p.0 + off[0], p.1 + off[1]]),
                 _ => Err(format!("anchor {name} is not a pin placed earlier on this sheet")),
@@ -504,7 +514,7 @@ fn resolve_with(layout: &DrawnLayout, view: &NetView, real: &NetView, lib: &Symb
     };
     let lookup_pin = |si: usize, r: &str, sheet_name: &str| -> Result<(P, String, String), String> {
         let (name, off) = split_offset(r)?;
-        let (inst, pin) = name.rsplit_once('.').ok_or_else(|| format!("\"{r}\" is not instance.pin"))?;
+        let (inst, pin) = split_pin(name, &pin_at).ok_or_else(|| format!("\"{r}\" is not instance.pin"))?;
         match pin_at.get(&(inst.to_string(), pin.to_string())) {
             Some((s, p)) if *s == si => Ok(((p.0 + off[0], p.1 + off[1]), inst.to_string(), pin.to_string())),
             Some(_) => Err(format!("{r} is drawn on another sheet than \"{sheet_name}\"")),

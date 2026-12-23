@@ -115,6 +115,10 @@ class Layouter:
         for name, i in self.inst.items():
             pins = [(p, v.get('net')) for p, v in sorted(i['pins'].items(), key=lambda kv: natural(kv[0]))]
             if len(pins) == 2:
+                # The symbol decides which pin is on the left.
+                where = (i.get('shapes') or [{}])[0].get('pins', {})
+                if all(p in where for p, _ in pins):
+                    pins.sort(key=lambda pn: where[pn[0]][0])
                 self.two[name] = pins
         self.on_net = {}
         for name, pins in self.two.items():
@@ -497,8 +501,44 @@ class Layouter:
         left, right = self.side_pins(view)
         ext = {-1: 0, 1: 0}
         up = down = 8
+        # Feedback: an input tied to the output, or parts from the output
+        # back to an input, go around the symbol (over it for the upper
+        # input, under it for the lower).
+        extra, follower = {}, set()
+        outs = [p for p in right if i['pins'][p].get('net')]
+        if len(outs) == 1 and i['pins'][outs[0]]['net'] not in self.rail:
+            onet = i['pins'][outs[0]]['net']
+            ox, oy = view['pins'][outs[0]]
+            for p in left:
+                ln = i['pins'][p].get('net')
+                px, py = view['pins'][p]
+                sign = -1 if py < oy else 1
+                loops = []
+                if ln == onet:
+                    follower.add(p)
+                    loops.append(None)
+                elif ln and ln not in self.rail:
+                    loops += [c for c in self.on_net.get(ln, []) if c not in self.placed and not self.is_bank(c) and self.ends(c, ln)[2] == onet]
+                for k, c in enumerate(loops):
+                    yl = sign * (11 + 6 * k)
+                    if c is None:
+                        cell.wires.append([[px, py], [px, yl], [ox, yl], [ox, oy]])
+                        extra[onet] = extra.get(onet, 0) + 1
+                    else:
+                        self.placed.add(c)
+                        first = self.ends(c, ln)[3]
+                        cx = (px + ox) // 2
+                        cell.parts.append(dict(inst=c, at=[cx, yl], rot=0 if first else 180))
+                        cell.wires.append([[px, py], [px, yl], [cx - 3, yl]])
+                        cell.wires.append([[cx + 3, yl], [ox, yl], [ox, oy]])
+                        extra[ln] = extra.get(ln, 0) + 1
+                        extra[onet] = extra.get(onet, 0) + 1
+                    if sign < 0:
+                        up = max(up, -yl + 5)
+                    else:
+                        down = max(down, yl + 4)
         for s, pins in ((-1, left), (1, right)):
-            pins = [p for p in pins if i['pins'][p].get('net')]
+            pins = [p for p in pins if i['pins'][p].get('net') and p not in follower]
             crowd = any(c not in self.placed and not self.is_bank(c) for p in pins for c in self.on_net.get(i['pins'][p]['net'], []))
             for k, p in enumerate(pins):
                 y = view['pins'][p][1]
@@ -506,7 +546,7 @@ class Layouter:
                 if crowd and len(pins) > 1:
                     mean = sum(view['pins'][q][1] for q in pins) / len(pins)
                     shift = int(round((k - (len(pins) - 1) / 2) * 14 - (y - mean)))
-                ln, u, d = self.lane(cell, i['pins'][p]['net'], '%s.%s' % (name, p), s, 1, shift=shift)
+                ln, u, d = self.lane(cell, i['pins'][p]['net'], '%s.%s' % (name, p), s, 1 + extra.get(i['pins'][p]['net'], 0), shift=shift)
                 ext[s] = max(ext[s], ln)
                 up, down = max(up, u - y - shift), max(down, d + y + shift)
         self.shape_ends(cell, name, view, skip=set(left + right))
@@ -514,6 +554,21 @@ class Layouter:
         cell.x0, cell.x1 = min(xs) - ext[-1] - 4, max(xs) + ext[1] + 4
         cell.y0, cell.y1 = -up - 6, down + 4
         cell.title = '%s%s · %s' % (i['refdes'], unit or '', i.get('hints', {}).get('part_no') or i['entity'])
+        return cell
+
+    # ── a one-pin part: a test point, a probe ──
+    def single(self, name):
+        cell = Cell(name)
+        self.placed.add(name)
+        pins = list(self.inst[name]['pins'].items())
+        cell.parts.append(dict(inst=name, at=[0, 0], symbol='box', w=6, pins=dict(left=[p for p, _ in pins]), label='above'))
+        ext = 4
+        for p, v in pins:
+            if v.get('net'):
+                cell.flags.append(dict(at='%s.%s' % (name, p), net=v['net'], style='label', dir='left', len=2))
+                ext = max(ext, 4 + self.label_len(v['net']))
+        cell.x0, cell.x1 = -ext - 2, 10
+        cell.y0, cell.y1 = -4, 8
         return cell
 
     # ── a two-pin part nothing else claimed ──
@@ -633,6 +688,9 @@ class Layouter:
         for name in sorted(self.two, key=natural):
             if name not in self.placed and not self.is_bank(name):
                 cells.append(self.orphan(name))
+        for name in sorted(self.inst, key=natural):
+            if len(self.inst[name]['pins']) < 2 and name not in self.placed:
+                cells.append(self.single(name))
         loose, by_cell = [], {}
         for c in sorted((c for c in self.two if c not in self.placed), key=natural):
             owner = self.decap_owner.get(c)
@@ -677,19 +735,30 @@ class Layouter:
             for p in c.parts:
                 if p['inst'] in self.shaped:
                     only = c.unit_pins if p['inst'] == c.name else None
-                    if len({v.get('net') for k, v in self.inst[p['inst']]['pins'].items() if supply(v.get('net')) and (only is None or k in only)}) > 1:
+                    if len({v.get('net') for k, v in self.inst[p['inst']]['pins'].items() if supply(v.get('net')) and v.get('dir') != 'power' and (only is None or k in only)}) > 1:
                         return True
             return False
         stage = lambda c: joins(c) or any(self.is_stage(p['inst']) for p in c.parts)
         size = lambda c: sum(1 for v in self.inst[c.name]['pins'].values() if v.get('net'))
         hub = lambda c: (c.name in self.inst and c.name not in self.two and c.name not in self.shaped
                          and self.inst[c.name].get('class') != 'connector' and not stage(c))
-        hubs = [c for c in cells if hub(c) and size(c) >= SMALL]
+        # The board's own hierarchy: a block with several parts inside it
+        # is a group of its own, whatever its size.
+        kids = {}
+        for i in self.inst.values():
+            if i.get('parent'):
+                kids[i['parent']] = kids.get(i['parent'], 0) + 1
+        block = lambda c: c.name in self.inst and kids.get(c.name, 0) >= 4 and not stage(c) and c.unit_pins is None
+        hubs = [c for c in cells if block(c) or (hub(c) and size(c) >= SMALL)]
         if not hubs:
             hubs = sorted((c for c in cells if hub(c)), key=lambda c: -size(c))[:1]
         power = [c for c in cells if stage(c) or c.name == 'rails']
         groups = [['power', power]] + [[h.name, [h]] for h in hubs]
         rest = [c for c in cells if c not in power and c not in hubs]
+        for g in groups[1:]:
+            inside = [c for c in rest if self.inst.get(c.name, {}).get('parent') == g[0]]
+            g[1] += inside
+            rest = [c for c in rest if c not in inside]
         while rest:
             best = None
             for c in rest:
@@ -716,11 +785,26 @@ class Layouter:
             ins = {n for n in nets[id(c)] if supply(n)} - made[id(c)]
             return 1 + max([depth(o, seen + (id(c),)) for o in groups[0][1] if id(o) not in seen and o is not c and made[id(o)] & ins] + [0])
         rank = {id(c): depth(c) for c in groups[0][1]}
+        # Other cells in the order the signal flows: a cell that drives a
+        # net comes before the cells that take it in.
+        drives = {}
+        for c in cells:
+            only = c.unit_pins
+            drives[id(c)] = {v['net'] for k, v in self.inst.get(c.name, {}).get('pins', {}).items()
+                             if v.get('dir') == 'out' and v.get('net') and (only is None or k in only)} - self.rail
+        def stage_no(c, among, seen=()):
+            ins = signal(c) - drives[id(c)]
+            return 1 + max([stage_no(o, among, seen + (id(c),)) for o in among if id(o) not in seen and o is not c and drives[id(o)] & ins] + [0])
         out = []
         for name, members in groups:
-            if members:
-                k = (lambda c: (c.name == 'rails', rank[id(c)], order[c.name])) if name == 'power' else key
-                out.append((name, sorted(members, key=k)))
+            if not members:
+                continue
+            if name == 'power':
+                k = lambda c: (c.name == 'rails', rank[id(c)], order[c.name])
+            else:
+                flow = {id(c): stage_no(c, members) if len(members) <= 12 else 0 for c in members}
+                k = lambda c: key(c)[:3] + (flow[id(c)], order[c.name])
+            out.append((name, sorted(members, key=k)))
         return out
 
     def made_rails(self, cell):
@@ -744,11 +828,15 @@ class Layouter:
             made = list(dict.fromkeys(made))
             if not made and all(c.name == 'rails' for c in cells):
                 return 'Power · decoupling'
+            if not made and not any(self.is_stage(p['inst']) for c in cells for p in c.parts):
+                return 'Circuit' + again
             return 'Power' + (' · ' + ', '.join(made[:4]) if made else again)
         if name == 'other':
             return 'Other circuits' + again
         i = self.inst[name]
         label = i.get('hints', {}).get('part_no') or i['entity']
+        if sum(1 for o in self.inst.values() if (o.get('hints', {}).get('part_no') or o['entity']) == label) > 1:
+            label = '%s %s' % (i['refdes'], label)
         kinds = {self.inst[p['inst']].get('class') for c in cells for p in c.parts if p['inst'] != name and p['inst'] not in self.two}
         extra = [w for k, w in (('connector', 'connectors'), ('opamp', 'analog'), ('crystal', 'clock'), ('oscillator', 'clock')) if k in kinds]
         extra = list(dict.fromkeys(extra))
@@ -830,6 +918,12 @@ class Layouter:
         shared = sorted((n for n, where in on.items() if len(where) > 1), key=lambda n: (n not in self.rail, natural(self.shown(n))))
         if not shared:
             return []
+        # A sheet of the nets between sheets is only worth drawing while
+        # they can be followed: past that, it shows the supply rails.
+        signals = [n for n in shared if n not in self.rail]
+        hidden = len(signals) if len(signals) > 16 else 0
+        if hidden:
+            shared = [n for n in shared if n in self.rail]
         left = [sh for sh in sheets if sh.power] or sheets[:1]
         right = [sh for sh in sheets if sh not in left] or [left.pop()]
         track = {}
@@ -849,7 +943,16 @@ class Layouter:
         lcol, lw, lh = column(left, 'right')
         rcol, rw, rh = column(right, 'left', 13)
         x0 = 10
-        for k, n in enumerate(shared):
+        # Tracks: nets that stay in the left column nearest to it (short
+        # ones first), nets that stay in the right column nearest to that
+        # (short ones last), nets that cross over in between.
+        lnames = {sh.d['name'] for sh in left}
+        def place(n):
+            ys = [y for _, y in pins_at[n]]
+            sides = {name in lnames for name, _ in pins_at[n]}
+            span = max(ys) - min(ys)
+            return (0, span) if sides == {True} else (2, -span) if sides == {False} else (1, min(ys))
+        for k, n in enumerate(sorted(shared, key=place)):
             track[n] = x0 + lw + 2 + 4 + 2 * k
         rx = x0 + lw + 2 + 4 + 2 * len(shared) + 4
         for sh, y, nets in lcol:
@@ -862,8 +965,10 @@ class Layouter:
                 ov.wire([track[n], min(ys)], [track[n], max(ys)])
             for name, y in pins_at[n]:
                 ov.wire('%s.%s' % (name, n), [track[n], y])
-        ov.d['size'] = [rx + rw + 14, max(lh, rh) + 16]
+        ov.d['size'] = [max(rx + rw + 14, 90 if hidden else 0), max(lh, rh) + 18]
         ov.note('Ground is on every sheet and is not drawn here.', x0, max(lh, rh) + 2)
+        if hidden:
+            ov.note('%d signal nets run between sheets; they are named on the sheets and not drawn here.' % hidden, x0, max(lh, rh) + 5)
         return [ov]
 
 def main():

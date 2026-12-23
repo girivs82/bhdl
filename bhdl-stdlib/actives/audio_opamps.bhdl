@@ -64,11 +64,10 @@ layout NE5532 {
     package SOIC-8;
 }
 
+// Drawn as two op-amp triangles; the supply pins ride on unit A.
 symbol NE5532 {
-    left   { IN_A_P, IN_A_N, IN_B_P, IN_B_N }
-    right  { OUT_A, OUT_B }
-    top    { V_PLUS }
-    bottom { V_MINUS }
+    part "A" { body opamp { INP = IN_A_P, INN = IN_A_N, OUT = OUT_A, VP = V_PLUS, VN = V_MINUS } }
+    part "B" { body opamp { INP = IN_B_P, INN = IN_B_N, OUT = OUT_B } }
 }
 
 // TL072 — dual JFET-input opamp (TI SLOS080).
@@ -120,9 +119,8 @@ layout TL072 {
     package SOIC-8;
 }
 
+// Drawn as two op-amp triangles; the supply pins ride on unit A.
 symbol TL072 {
-    left   { IN_A_P, IN_A_N, IN_B_P, IN_B_N }
-    right  { OUT_A, OUT_B }
-    top    { V_PLUS }
-    bottom { V_MINUS }
+    part "A" { body opamp { INP = IN_A_P, INN = IN_A_N, OUT = OUT_A, VP = V_PLUS, VN = V_MINUS } }
+    part "B" { body opamp { INP = IN_B_P, INN = IN_B_N, OUT = OUT_B } }
 }
