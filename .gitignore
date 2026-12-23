@@ -102,3 +102,4 @@ bhdl-stdlib/safety/*.local.toml
 # tests/circuits/ fixtures; generated sidecars and reports live here)
 scratch/
 *.dSYM/
+__pycache__/
