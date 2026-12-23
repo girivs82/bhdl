@@ -504,3 +504,35 @@ fn a_block_is_drawn_as_its_parts_and_a_net_between_two_groups_as_a_wire() {
     let x_of = |inst: &str| sheet["parts"].as_array().unwrap().iter().find(|p| p["inst"] == inst).unwrap()["at"][0].as_i64().unwrap();
     assert!(x_of("blinker_timer") < x_of("gate"), "what drives a net stands left of what takes it");
 }
+
+#[test]
+fn a_chain_ends_in_line_and_a_rail_test_point_stands_on_its_rail() {
+    let dir = std::env::temp_dir().join("bhdl_drawn_compact_files");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = dir.join("ladder.sch.json");
+    let (_, ok, log) = draw_without_layout("bhdl_drawn_ladder", "test_595_ladder.bhdl", &["--save-layout", saved.to_str().unwrap()]);
+    assert!(ok, "{log}");
+    let layout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    // Eight resistor-LED chains to ground: each LED lies in line with its
+    // resistor, so no LED is drawn turned.
+    let turned = layout["sheets"][0]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["inst"].as_str().unwrap().starts_with("led_"))
+        .filter(|p| matches!(p["rot"].as_i64(), Some(90) | Some(270)))
+        .count();
+    assert_eq!(turned, 0, "{}", layout["sheets"][0]["parts"]);
+
+    let saved = dir.join("reg.sch.json");
+    let (_, ok, log) = draw_without_layout("bhdl_drawn_reg_tp", "test_7805_regulator_realistic.bhdl", &["--save-layout", saved.to_str().unwrap()]);
+    assert!(ok, "{log}");
+    let layout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    // The output rail's test point is wired to the regulator's output lane.
+    let wired = layout["sheets"][0]["wires"].as_array().unwrap().iter().any(|w| {
+        let w = w.as_array().unwrap();
+        w.iter().any(|p| p.as_str().map(|s| s.starts_with("tp_vout.")).unwrap_or(false))
+    });
+    assert!(wired, "{}", layout["sheets"][0]["wires"]);
+}

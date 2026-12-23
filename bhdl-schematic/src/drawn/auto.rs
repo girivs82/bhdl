@@ -595,11 +595,31 @@ impl<'a> Auto<'a> {
             cursor = x + TAP - 4;
             down = 12;
         }
+        // The rail's test points stand on it where it is made.
+        let mut up = 7;
+        for t in self.ones.get(net).cloned().unwrap_or_default() {
+            if self.placed.contains(&t) {
+                continue;
+            }
+            self.placed.insert(t.clone());
+            let pin = self.inst(&t).pins.keys().next().cloned().unwrap_or_default();
+            let x = cursor + if at.s > 0 { 4 } else { 10 };
+            let mut body = part(&t, at.pt(x + 2 * at.s, -6), 0);
+            body.symbol = Some("box".into());
+            body.w = Some(6);
+            body.pins = Some(SidePins { left: vec![pin.clone()], ..Default::default() });
+            body.label = Some("above".into());
+            cell.parts.push(body);
+            main.push(at.pt(x, 0));
+            cell.wires.push(vec![at.pt(x, 0), Pt::Ref(pin_ref(&t, &pin))]);
+            cursor = x + if at.s > 0 { 10 } else { 2 };
+            up = 12;
+        }
         cursor += 4;
         main.push(at.pt(cursor, 0));
         cell.wires.push(main);
         cell.flags.push(flag(at.pt(cursor, 0), net, None, None, 3));
-        (cursor + 4, 7, down)
+        (cursor + 4, up, down)
     }
 
     /// Lay the two-pin parts of `net` along a lane. `joined` pins of
@@ -652,6 +672,7 @@ impl<'a> Auto<'a> {
         }
         self.owned.insert(net.to_string());
         let mut net = net.to_string();
+        let (mut chained, mut main_done) = (false, false);
         loop {
             let cands: Vec<String> = self
                 .on_net
@@ -716,10 +737,37 @@ impl<'a> Auto<'a> {
                 cursor = x + if at.s > 0 { 10 } else { 2 };
                 up = up.max(12);
             }
+            // The last part of a chain, with nothing else on its net, goes
+            // on in line to its rail: a row of such chains (an LED after
+            // each resistor) then takes a row each, not a column each.
+            let ends_chain = chained && hung.len() == 1 && cont.is_none() && joined == 0 && drawn + 1 == self.net_pins(&net);
             for c in hung {
                 let (pn, po, other, first) = self.ends(&c, &net);
                 self.placed.insert(c.clone());
                 drawn += 1;
+                if ends_chain {
+                    let cx = cursor + 5;
+                    cell.parts.push(part(&c, at.pt(cx, 0), if (at.s > 0) == first { 0 } else { 180 }));
+                    main.push(Pt::Ref(pin_ref(&c, &pn)));
+                    let goes_up = other.as_deref().map(|o| self.supply(o)).unwrap_or(false);
+                    cursor = cx + 5;
+                    match other {
+                        // A supply's name is as wide as the part: it stands clear of it.
+                        Some(other) if goes_up => {
+                            let x = cx + 5 + self.label_len(&other) / 2;
+                            cell.wires.push(vec![Pt::Ref(pin_ref(&c, &po)), at.pt(x, 0)]);
+                            self.end_flag(cell, at.pt(x, 0), &other, "up", 2);
+                            up = up.max(6);
+                            cursor = x + self.label_len(&other) / 2;
+                        }
+                        Some(other) => self.end_flag(cell, Pt::Ref(pin_ref(&c, &po)), &other, "down", 1),
+                        None => {}
+                    }
+                    up = up.max(4);
+                    down = down.max(4);
+                    main_done = true;
+                    continue;
+                }
                 let x = cursor + 4;
                 let goes_up = other.as_deref().map(|o| self.supply(o)).unwrap_or(false);
                 if goes_up {
@@ -737,6 +785,7 @@ impl<'a> Auto<'a> {
                 cursor = x + TAP - 4;
             }
             let Some(cont) = cont else { break };
+            chained = true;
             let (pn, po, other, first) = self.ends(&cont, &net);
             self.placed.insert(cont.clone());
             drawn += 1;
@@ -770,6 +819,10 @@ impl<'a> Auto<'a> {
                 return (cursor + self.label_len(&net), up, down);
             }
             self.owned.insert(net.clone());
+        }
+        if main_done {
+            cell.wires.push(main);
+            return (cursor, up, down);
         }
         let more = drawn < self.net_pins(&net);
         if joined != 0 {
@@ -1798,15 +1851,20 @@ impl<'a> Auto<'a> {
             let mut cur: Vec<Placed> = Vec::new();
             let (mut x, mut y, mut row_h) = (8, 12, 0);
             let mut col: Option<(i32, i32, i32)> = None;
+            // Short cells stack in columns as tall as the tallest cell,
+            // which sets the height of its row anyway.
+            let tallest = members.iter().map(|k| cells[*k].y1 - cells[*k].y0 + 8).max().unwrap_or(0);
             for &k in members {
                 let c = &cells[k];
                 let (w, h) = (c.x1 - c.x0 + 6, c.y1 - c.y0 + 8);
                 if let Some((cx, cy, cw)) = col {
-                    if cy + h <= y + row_h && w <= cw.max(SHEET_W - cx) {
+                    let floor = if y + tallest <= max_h { y + row_h.max(tallest) } else { y + row_h };
+                    if cy + h <= floor && w <= cw.max(SHEET_W - cx) {
                         // Room under the last cell of this row: stack it there.
                         cur.push(Placed { cell: k, ox: cx - c.x0 + 3, oy: cy - c.y0 + 5, px: cx, py: cy, w, h });
                         x = x.max(cx + w + 4);
                         col = Some((cx, cy + h + 4, cw.max(w)));
+                        row_h = row_h.max(cy + h - y);
                         continue;
                     }
                 }

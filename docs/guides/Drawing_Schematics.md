@@ -197,6 +197,11 @@ of two names (`drawn::join`). Every such wire is tried against the checker
 and kept only when the sheet still matches the netlist with no new
 warning or crossing.
 
+The last part of a chain goes on in line to its rail when nothing else is
+on its net (an LED after its resistor), so a row of such chains takes a
+row each. Short groups stack in columns beside a tall one. A test point on
+a supply rail stands on the rail where a regulator makes it.
+
 ## Hints: the judgement calls, without the drawing
 
 The automatic layout cannot know what a circuit is for. A hints file tells
