@@ -17,15 +17,20 @@
 //!   wrong;
 //! * the **ink** ([`svg::render`]): deterministic SVG, no LLM at build time.
 //!
+//! A board with no layout file is drawn by [`auto::auto_layout`]: fixed
+//! drawing rules, no model, checked like any authored layout.
+//!
 //! Electrical data never lives in the layout file: values, reference
 //! designators, pin names and net names all come from the netlist.
 
+pub mod auto;
 pub mod brief;
 pub mod engine;
 pub mod layout;
 pub mod svg;
 pub mod symbols;
 
+pub use auto::auto_layout;
 pub use brief::{net_view, NetView};
 pub use engine::{resolve, Report, Resolved};
 pub use layout::DrawnLayout;

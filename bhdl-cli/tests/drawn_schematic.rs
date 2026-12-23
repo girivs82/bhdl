@@ -237,3 +237,72 @@ fn a_wire_through_a_label_and_a_covered_group_are_warned_about() {
     assert!(log.contains("is struck through by a wire"), "{log}");
     assert!(log.contains("the title block covers part of the group"), "{log}");
 }
+
+/// Stage a board with NO layout file beside it and draw it.
+fn draw_without_layout(name: &str, board_file: &str, extra: &[&str]) -> (PathBuf, bool, String) {
+    let root = workspace_root();
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let board = dir.join(board_file);
+    std::fs::copy(root.join("tests/circuits/realistic").join(board_file), &board).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bhdl-cli"))
+        .current_dir(&root)
+        .env_remove("BHDL_LIB_PATH")
+        .arg(&board)
+        .args(["visualize", "-o"])
+        .arg(dir.join("view.html"))
+        .arg("--drawn")
+        .arg(dir.join("auto.svg"))
+        .args(extra)
+        .output()
+        .expect("spawn bhdl-cli");
+    let log = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    (dir, out.status.success(), log)
+}
+
+#[test]
+fn a_board_with_no_layout_file_is_laid_out_automatically() {
+    let (dir, ok, log) = draw_without_layout("bhdl_drawn_auto_uno", "arduino_uno_r3.bhdl", &[]);
+    assert!(ok, "{log}");
+    assert!(log.contains("laying the board out automatically"), "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist — 70/70 parts"), "{log}");
+    assert!(log.contains("0 readability warnings"), "{log}");
+    // Functional sheets behind an overview, and real symbols on them.
+    for (n, title) in [(1, "Overview"), (2, "Power"), (3, "ATMEGA328P-PU"), (4, "ATMEGA16U2-MU")] {
+        let svg = std::fs::read_to_string(dir.join(format!("auto_{n}.svg"))).unwrap();
+        assert!(svg.contains(title), "sheet {n} should be titled {title}");
+        assert!(svg.contains("wiring verified against netlist"));
+    }
+}
+
+#[test]
+fn the_automatic_layout_can_be_saved_and_drawn_again_as_a_layout_file() {
+    let (dir, ok, log) = draw_without_layout("bhdl_drawn_auto_save", "precision_opamp_circuit.bhdl", &["--save-layout"]);
+    // --save-layout needs a path: the bare flag is a usage error.
+    assert!(!ok, "{log}");
+    let saved = dir.join("precision_opamp_circuit.bhdl.sch.json");
+    let (dir, ok, log) =
+        draw_without_layout("bhdl_drawn_auto_save", "precision_opamp_circuit.bhdl", &["--save-layout", saved.to_str().unwrap()]);
+    assert!(ok, "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist — 18/18 parts"), "{log}");
+    let layout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    // Feedback is drawn around the op-amp: plain grid-point wires of four corners.
+    let wires = layout["sheets"][0]["wires"].as_array().unwrap();
+    assert!(wires.iter().any(|w| w.as_array().unwrap().len() == 4 && w[0].is_array()), "follower loop missing");
+    // The saved file is now the board's layout: the next run reads it.
+    let out = Command::new(env!("CARGO_BIN_EXE_bhdl-cli"))
+        .current_dir(workspace_root())
+        .env_remove("BHDL_LIB_PATH")
+        .arg(dir.join("precision_opamp_circuit.bhdl"))
+        .args(["visualize", "-o"])
+        .arg(dir.join("view.html"))
+        .arg("--drawn")
+        .arg(dir.join("again.svg"))
+        .output()
+        .expect("spawn bhdl-cli");
+    let log = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{log}");
+    assert!(!log.contains("automatically"), "{log}");
+    assert!(log.contains("connectivity VERIFIED against netlist — 18/18 parts"), "{log}");
+}

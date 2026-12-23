@@ -22,6 +22,7 @@ BHDL (Board Hardware Description Language) is a domain-specific language for des
   - `analyze` - Run semantic analysis
   - `synthesize` - Generate netlist
   - `visualize` - Create interactive schematic visualization (HTML)
+    - `visualize --drawn out.svg` - Drawn schematic sheets, checked against the netlist: uses `<board>.bhdl.sch.json` when present, otherwise lays the board out automatically (`--save-layout`, `--auto-layout`; see `docs/guides/Drawing_Schematics.md`)
 
 ## Architecture
 
