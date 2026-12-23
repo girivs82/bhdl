@@ -80,6 +80,19 @@ pub fn route_board(board: &Board, existing: &[Route], wanted: &[bool]) -> Result
         params.layer_bias = Some((pref, env_f64("BHDL_PNR_OCTO_BIAS").unwrap_or(0.15)));
     }
 
+    // Dedicated plane layers carry fills, not tracks.
+    for (l, name) in ob.layers.iter().enumerate() {
+        let signal = board
+            .layer_stack
+            .layers
+            .iter()
+            .find(|bl| &bl.name == name)
+            .map_or(true, |bl| bl.kind == crate::types::LayerKind::Signal);
+        if !signal {
+            params.no_route_layers |= 1 << l;
+        }
+    }
+
     let layer_of: Vec<usize> = ob
         .layers
         .iter()

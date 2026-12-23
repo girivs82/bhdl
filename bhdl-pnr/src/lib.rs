@@ -1668,7 +1668,11 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
 
     // 4. Legalization
     info!("Legalizing placement...");
-    if rigid_groups.is_empty() {
+    // SATELLITES groups were rigid through the solve only: a group
+    // need not fit the board as one body (a chip with parts on two
+    // sides can be wider than a small board), so each part is
+    // legalized on its own from its place beside its pin.
+    if rigid_groups.is_empty() || theta_held.iter().any(|&h| h) {
         legalization::legalize(&mut board, 0.1);
     } else {
         let blocks: Vec<Vec<(usize, f64, f64)>> =

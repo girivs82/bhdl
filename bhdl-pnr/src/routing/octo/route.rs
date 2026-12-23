@@ -34,11 +34,13 @@ pub struct Params {
     pub skip_nets: Vec<bool>,
     /// Preferred layer and the extra cost, as a fraction, of running on any other layer.
     pub layer_bias: Option<(u8, f64)>,
+    /// Layers that carry no tracks (dedicated planes). Vias still pass through.
+    pub no_route_layers: LayerMask,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { grid: 0, via_cost: 12.0, bend_cost: 0.4, pour_cost: 0.5, max_rounds: 40, verbose: false, no_tidy: false, skip_nets: Vec::new(), layer_bias: None }
+        Params { grid: 0, via_cost: 12.0, bend_cost: 0.4, pour_cost: 0.5, max_rounds: 40, verbose: false, no_tidy: false, skip_nets: Vec::new(), layer_bias: None, no_route_layers: 0 }
     }
 }
 
@@ -390,6 +392,9 @@ impl<'a> Router<'a> {
 
     /// May a track of class `rc` and net `net` have its centre on this node?
     fn track_ok(&mut self, rc: usize, l: usize, x: i32, y: i32, net: NetId) -> bool {
+        if self.params.no_route_layers >> l & 1 == 1 {
+            return false;
+        }
         let c = self.cell(x, y);
         let mut v = self.stat_track[rc * self.nl + l][c];
         if v == 0 {
