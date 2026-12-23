@@ -1721,6 +1721,150 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         board.components[ci].placement = orig;
     }
 
+    // 4.65 Channel copper is furniture: a certified channel column
+    // carries its copper with it, and that copper is laid down again
+    // at routing time. The placer and legalizer above only see part
+    // bodies, so a free part could settle in a gap of the column right
+    // on top of a copied track; the checker then threw the copied
+    // route away and the general router rebuilt it by hand (mixer:
+    // 8 of 73 copied nets). Move such a part to the nearest legal
+    // spot whose pads clear the column copper.
+    if !stamped_channels.is_empty() {
+        let n_layers = board.layer_stack.layers.len();
+        let clearance = board.config.min_spacing_mm;
+        let via_r = board.layer_stack.via.pad_mm / 2.0;
+        // Channel copper in board coords: (layer, a, b, half width);
+        // vias as (x, y) through barrels.
+        let mut segs: Vec<(usize, (f64, f64), (f64, f64), f64)> = Vec::new();
+        let mut vias: Vec<(f64, f64)> = Vec::new();
+        let mut member = vec![false; board.components.len()];
+        for ch in &stamped_channels {
+            for (k, grp) in ch.groups.iter().enumerate() {
+                for &ci in grp {
+                    member[ci] = true;
+                }
+                if !ch.frozen[k] {
+                    continue;
+                }
+                let (ex, ey) = ch.expect[k];
+                for (_, r) in &ch.routes {
+                    for sg in &r.segments {
+                        segs.push((
+                            sg.layer,
+                            (sg.start.0 + ex, sg.start.1 + ey),
+                            (sg.end.0 + ex, sg.end.1 + ey),
+                            sg.width_mm / 2.0,
+                        ));
+                    }
+                    for v in &r.vias {
+                        vias.push((v.x + ex, v.y + ey));
+                    }
+                }
+            }
+        }
+        // Does part `k`, as placed, put a pad too close to channel copper?
+        let fouls = |board: &Board, k: usize| -> bool {
+            let comp = &board.components[k];
+            let (cos_t, sin_t) = (comp.theta.cos(), comp.theta.sin());
+            let quarter =
+                ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2);
+            for pin in &comp.pins {
+                if pin.unplaced {
+                    continue;
+                }
+                let gx = comp.x + pin.dx * cos_t - pin.dy * sin_t;
+                let gy = comp.y + pin.dx * sin_t + pin.dy * cos_t;
+                let (pw, ph, thru) = match &pin.pad {
+                    Some(p) => (p.width_mm, p.height_mm, p.drill_mm.is_some()),
+                    None => (0.5, 0.5, false),
+                };
+                let (pw, ph) = if quarter == 1 { (ph, pw) } else { (pw, ph) };
+                let (x0, y0, x1, y1) =
+                    (gx - pw / 2.0, gy - ph / 2.0, gx + pw / 2.0, gy + ph / 2.0);
+                let on = |layer: usize| {
+                    thru || (layer == 0 && matches!(comp.side, BoardSide::Top))
+                        || (layer + 1 == n_layers && matches!(comp.side, BoardSide::Bottom))
+                };
+                for &(layer, a, b, hw) in &segs {
+                    if on(layer)
+                        && geom::segment_rect_dist(a, b, x0, y0, x1, y1) < hw + clearance
+                    {
+                        return true;
+                    }
+                }
+                for &(vx, vy) in &vias {
+                    if geom::segment_rect_dist((vx, vy), (vx, vy), x0, y0, x1, y1)
+                        < via_r + clearance
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let mut moved = 0usize;
+        let mut stuck = 0usize;
+        for k in 0..board.components.len() {
+            if member[k] || !board.components[k].placement.is_free() || !fouls(&board, k) {
+                continue;
+            }
+            let (ox, oy, ot) = (
+                board.components[k].x,
+                board.components[k].y,
+                board.components[k].theta,
+            );
+            // Rings of growing radius, nearest first. The part keeps
+            // its rotation when any spot within reach takes it that
+            // way; only then are the other quarter turns tried.
+            let step = 0.25f64;
+            let mut found = false;
+            'search: for turn in 0..4 {
+                board.components[k].theta = ot + turn as f64 * std::f64::consts::FRAC_PI_2;
+                for ring in 0..=160i64 {
+                    if ring == 0 && turn == 0 {
+                        continue;
+                    }
+                    let mut best: Option<(f64, f64, f64)> = None;
+                    for i in -ring..=ring {
+                        for j in -ring..=ring {
+                            if i.abs().max(j.abs()) != ring {
+                                continue;
+                            }
+                            let (dx, dy) = (i as f64 * step, j as f64 * step);
+                            board.components[k].x = ox + dx;
+                            board.components[k].y = oy + dy;
+                            if placement::detailed::is_legal(&board, k) && !fouls(&board, k) {
+                                let d = dx * dx + dy * dy;
+                                if best.map_or(true, |b| d < b.2 - 1e-12) {
+                                    best = Some((ox + dx, oy + dy, d));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((x, y, _)) = best {
+                        board.components[k].x = x;
+                        board.components[k].y = y;
+                        found = true;
+                        break 'search;
+                    }
+                }
+            }
+            if found {
+                moved += 1;
+            } else {
+                board.components[k].x = ox;
+                board.components[k].y = oy;
+                board.components[k].theta = ot;
+                stuck += 1;
+            }
+        }
+        if moved + stuck > 0 {
+            info!(
+                "channel copper: {moved} free part(s) moved off copied channel tracks, {stuck} left in place (no legal spot within 40mm)"
+            );
+        }
+    }
+
     // 4.7 Split-plane regions: several rails can share one Power layer;
     // each gets a BAND along the axis of larger pin spread, boundaries
     // at midpoints between rail centroids (computable only now — pin
@@ -2771,8 +2915,12 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                         if on_via {
                             continue;
                         }
+                        // Same layer only: a copy of this track on
+                        // the other face does not hold its end (the
+                        // checker and KiCad both judge per layer).
                         let attached = r.segments.iter().enumerate().any(|(sj, s2)| {
                             sj != si
+                                && s2.layer == sg.layer
                                 && geom::point_segment_dist(pt, s2.start, s2.end)
                                     < s2.width_mm / 2.0 + 0.01
                         });
@@ -2791,6 +2939,14 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                 }
             }
             if pruned_here > 0 {
+                // A via that no remaining track reaches went with its stub.
+                let segs = &r.segments;
+                r.vias.retain(|v| {
+                    segs.iter().any(|sg| {
+                        (sg.start.0 - v.x).hypot(sg.start.1 - v.y) < 0.4
+                            || (sg.end.0 - v.x).hypot(sg.end.1 - v.y) < 0.4
+                    })
+                });
                 r.path_spans.clear();
                 r.path_parents.clear();
                 r.via_spans.clear();
