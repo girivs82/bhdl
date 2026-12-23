@@ -16708,8 +16708,13 @@ fn validate_and_rip(
                 });
             }
         }
+        // A drilled pad (on both outer faces) has copper on every layer,
+        // which is how the exporter writes it (`*.Cu`): an inner-layer
+        // track may end on it, and must clear it when it is foreign.
         let pad_on_layer = |p: &PadRect, layer: usize| -> bool {
-            (layer == 0 && p.layer_top) || (layer == n_layers - 1 && p.layer_bot)
+            (p.layer_top && p.layer_bot)
+                || (layer == 0 && p.layer_top)
+                || (layer == n_layers - 1 && p.layer_bot)
         };
         // Exact segment-to-pad distance on the EXPORTED shape: a
         // roundrect/oval is the Minkowski sum of the corner-inset rect

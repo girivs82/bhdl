@@ -107,9 +107,21 @@ pub fn route_board(board: &Board, existing: &[Route], wanted: &[bool]) -> Result
     // New tracks can cut a pour and strand pads that relied on it, so the
     // board is re-examined after each pass and stranded pads are routed.
     let (kept_tracks, kept_vias) = (ob.tracks.len(), ob.vias.len());
-    for pass in 0..4 {
+    let max_passes: usize = std::env::var("BHDL_PNR_OCTO_PASSES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    for pass in 0..max_passes {
         let out = {
-            let mut router = route::Router::new(&ob, params.clone());
+            let mut p = params.clone();
+            p.verbose = log::log_enabled!(log::Level::Debug);
+            if let Some(g) = std::env::var("BHDL_PNR_OCTO_GRID_UM").ok().and_then(|v| v.parse::<i64>().ok()) {
+                p.grid = g * 1000;
+            }
+            if let Some(w) = std::env::var("BHDL_PNR_OCTO_HW").ok().and_then(|v| v.parse().ok()) {
+                p.heur_weight = w;
+            }
+            let mut router = route::Router::new(&ob, p);
             if router.job_count() == 0 {
                 break;
             }
@@ -123,6 +135,15 @@ pub fn route_board(board: &Board, existing: &[Route], wanted: &[bool]) -> Result
             out.rounds,
             out.unrouted
         );
+        // A connection that failed with the whole board to search will fail
+        // again; later passes leave that net to the completion passes.
+        if std::env::var("BHDL_PNR_OCTO_RETRY_FAILED").is_err() {
+            for &n in &out.failed_nets {
+                if let Some(s) = params.skip_nets.get_mut(n as usize) {
+                    *s = true;
+                }
+            }
+        }
         let added = out.tracks.len() + out.vias.len();
         ob.tracks.extend(out.tracks);
         ob.vias.extend(out.vias);

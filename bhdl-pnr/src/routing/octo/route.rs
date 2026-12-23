@@ -36,11 +36,15 @@ pub struct Params {
     pub layer_bias: Option<(u8, f64)>,
     /// Layers that carry no tracks (dedicated planes). Vias still pass through.
     pub no_route_layers: LayerMask,
+    /// Goal-direction weight in sixteenths. 16 is plain A*; above that the
+    /// search leans toward the target and accepts a path up to that much
+    /// costlier than the best one.
+    pub heur_weight: u32,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { grid: 0, via_cost: 12.0, bend_cost: 0.4, pour_cost: 0.5, max_rounds: 40, verbose: false, no_tidy: false, skip_nets: Vec::new(), layer_bias: None, no_route_layers: 0 }
+        Params { grid: 0, via_cost: 12.0, bend_cost: 0.4, pour_cost: 0.5, max_rounds: 40, verbose: false, no_tidy: false, skip_nets: Vec::new(), layer_bias: None, no_route_layers: 0, heur_weight: 24 }
     }
 }
 
@@ -106,6 +110,8 @@ const DY: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
 const STEP: u32 = 1000;
 const DIAG: u32 = 1414;
 const START: u16 = u16::MAX;
+/// Negotiation rounds without a new low in contested nets before giving up.
+const STALL_ROUNDS: usize = 8;
 
 pub struct Router<'a> {
     board: &'a Board,
@@ -128,6 +134,7 @@ pub struct Router<'a> {
     mark_epoch: u32,
     tmark: Vec<Vec<u32>>,
     tepoch: u32,
+    closed: Vec<u8>,
     gs: Vec<u32>,
     pred: Vec<u16>,
     heap: BinaryHeap<Reverse<u64>>,
@@ -142,14 +149,25 @@ pub struct Outcome {
     pub vias: Vec<Via>,
     pub rounds: usize,
     pub unrouted: usize,
+    /// Nets with a connection that no search could make, even with the
+    /// whole board as its window. More copper will not change that.
+    pub failed_nets: Vec<NetId>,
 }
+
+/// Cells the fine grid may cost before the coarse one is used instead.
+/// Search time grows with the cell count, and a board this large has room
+/// to route on 0.1 mm; clearances are checked exactly on either grid.
+const FINE_GRID_CELLS: i64 = 1_000_000;
 
 fn pick_grid(board: &Board) -> Nm {
     let tight = board.rules.classes.iter().map(|c| c.track_width / 2 + c.clearance).min().unwrap_or(mm(0.3));
-    if tight >= mm(0.3) {
+    let bb = board.bbox();
+    let fine = mm(0.05);
+    let cells = ((bb.x1 - bb.x0) / fine) * ((bb.y1 - bb.y0) / fine);
+    if tight >= mm(0.3) || cells > FINE_GRID_CELLS {
         mm(0.1)
     } else {
-        mm(0.05)
+        fine
     }
 }
 
@@ -206,6 +224,7 @@ impl<'a> Router<'a> {
             mark_epoch: 0,
             tmark: vec![vec![0; cells]; nl],
             tepoch: 0,
+            closed: Vec::new(),
             gs: Vec::new(),
             pred: Vec::new(),
             heap: BinaryHeap::new(),
@@ -215,6 +234,10 @@ impl<'a> Router<'a> {
         };
         r.raster_pours();
         r.make_jobs(&class_of);
+        log::debug!(
+            "octo: grid {} um, {}x{} cells, {} layer(s), {} class(es), {} job(s)",
+            r.g / 1000, r.w, r.h, r.nl, r.classes.len(), r.jobs.len()
+        );
         r
     }
 
@@ -574,39 +597,56 @@ impl<'a> Router<'a> {
         sources: &[(Node, u32)],
         win: (i32, i32, i32, i32),
         tbox: Option<(i32, i32, i32, i32)>,
+        target: u32,
         hard: bool,
     ) -> Option<Vec<Node>> {
         let (wx0, wy0, wx1, wy1) = win;
         let ww = (wx1 - wx0 + 1) as usize;
         let wh = (wy1 - wy0 + 1) as usize;
         let nl = self.nl;
-        let nstates = ww * wh * nl * 9;
+        // Only layers that can carry a track take part in the search state.
+        let mut slot_of = [usize::MAX; 32];
+        let mut layer_at = [0usize; 32];
+        let mut nslots = 0;
+        for l in 0..nl {
+            if self.params.no_route_layers & (1 << l) == 0 {
+                slot_of[l] = nslots;
+                layer_at[nslots] = l;
+                nslots += 1;
+            }
+        }
+        let nstates = ww * wh * nslots * 9;
         if self.gs.len() < nstates {
             self.gs.resize(nstates, u32::MAX);
             self.pred.resize(nstates, 0);
         }
         self.gs[..nstates].fill(u32::MAX);
+        if self.closed.len() < nstates {
+            self.closed.resize(nstates, 0);
+        }
+        self.closed[..nstates].fill(0);
         self.heap.clear();
         let gmm = self.g as f64 / 1e6;
         let via_cost = (self.params.via_cost / gmm * STEP as f64) as u32;
         let bend_cost = (self.params.bend_cost / gmm * STEP as f64) as u32;
         let pour_pct = (self.params.pour_cost * 100.0) as u32;
         let pres = self.pres;
-        let tepoch = self.tepoch;
+        let tepoch = target;
+        let hw = self.params.heur_weight;
         let heur = |x: i32, y: i32| -> u32 {
             match tbox {
                 None => 0,
                 Some((tx0, ty0, tx1, ty1)) => {
                     let dx = (tx0 - x).max(x - tx1).max(0) as u32;
                     let dy = (ty0 - y).max(y - ty1).max(0) as u32;
-                    dx.max(dy) * STEP + dx.min(dy) * (DIAG - STEP)
+                    (dx.max(dy) * STEP + dx.min(dy) * (DIAG - STEP)) * hw / 16
                 }
             }
         };
-        let sidx = |l: usize, x: i32, y: i32, d: usize| -> usize { ((l * wh + (y - wy0) as usize) * ww + (x - wx0) as usize) * 9 + d };
+        let sidx = |l: usize, x: i32, y: i32, d: usize| -> usize { ((slot_of[l] * wh + (y - wy0) as usize) * ww + (x - wx0) as usize) * 9 + d };
 
         for &(n, c) in sources {
-            if n.x < wx0 || n.x > wx1 || n.y < wy0 || n.y > wy1 || !self.track_ok(rc, n.l as usize, n.x, n.y, net) {
+            if n.x < wx0 || n.x > wx1 || n.y < wy0 || n.y > wy1 || slot_of[n.l as usize] == usize::MAX || !self.track_ok(rc, n.l as usize, n.x, n.y, net) {
                 continue;
             }
             let i = sidx(n.l as usize, n.x, n.y, 8);
@@ -625,11 +665,14 @@ impl<'a> Router<'a> {
             let ci = i / 9;
             let x = (ci % ww) as i32 + wx0;
             let y = ((ci / ww) % wh) as i32 + wy0;
-            let l = ci / (ww * wh);
+            let l = layer_at[ci / (ww * wh)];
             let gc = self.gs[i];
-            if f > gc + heur(x, y) {
+            if f > gc + heur(x, y) || self.closed[i] != 0 {
                 continue;
             }
+            // Each state is expanded once: with the weighted heuristic a
+            // state could otherwise be reopened many times over.
+            self.closed[i] = 1;
             self.expansions += 1;
             let cell = self.cell(x, y);
             if self.tmark[l][cell] == tepoch {
@@ -668,7 +711,7 @@ impl<'a> Router<'a> {
                 }
                 let ng = gc.saturating_add(cost);
                 let ni = sidx(l, nx, ny, nd);
-                if ng < self.gs[ni] {
+                if ng < self.gs[ni] && self.closed[ni] == 0 {
                     self.gs[ni] = ng;
                     self.pred[ni] = d as u16;
                     self.heap.push(Reverse((((ng + heur(nx, ny)) as u64) << 32) | ni as u64));
@@ -679,7 +722,7 @@ impl<'a> Router<'a> {
                 let occ = self.occ_via[rc][cell] as u32;
                 if !(hard && occ > 0) {
                     for l2 in 0..nl {
-                        if l2 == l || !self.track_ok(rc, l2, x, y, net) {
+                        if l2 == l || slot_of[l2] == usize::MAX || !self.track_ok(rc, l2, x, y, net) {
                             continue;
                         }
                         if hard && self.occ_track[rc * nl + l2][cell] > 0 {
@@ -687,7 +730,7 @@ impl<'a> Router<'a> {
                         }
                         let ng = gc.saturating_add(via_cost + occ * pres * 4);
                         let ni = sidx(l2, x, y, 8);
-                        if ng < self.gs[ni] {
+                        if ng < self.gs[ni] && self.closed[ni] == 0 {
                             self.gs[ni] = ng;
                             self.pred[ni] = (16 + l * 9 + d) as u16;
                             self.heap.push(Reverse((((ng + heur(x, y)) as u64) << 32) | ni as u64));
@@ -704,7 +747,7 @@ impl<'a> Router<'a> {
             let ci = i / 9;
             let x = (ci % ww) as i32 + wx0;
             let y = ((ci / ww) % wh) as i32 + wy0;
-            let l = ci / (ww * wh);
+            let l = layer_at[ci / (ww * wh)];
             path.push(Node { l: l as u8, x, y });
             let p = self.pred[i];
             if p == START {
@@ -727,6 +770,11 @@ impl<'a> Router<'a> {
         let groups = self.jobs[ji].groups.clone();
         let mut conns: Vec<Conn> = Vec::new();
         self.tepoch += 1;
+        let te = self.tepoch;
+        // Every grid node of the tree so far, as a start set for searches
+        // that run from the tree toward a compact group.
+        let mut tree_nodes: Vec<(Node, u32)> = Vec::new();
+        let mut has_island = false;
         let mut anchors: HashMap<Node, Pt> = HashMap::new();
         let mut tree_pts: Vec<Pt> = Vec::new();
         let mut tbox = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
@@ -749,10 +797,11 @@ impl<'a> Router<'a> {
                         for x in bx0..=bx1 {
                             let c = self.cell(x, y);
                             if self.sim.island_at[l][c] == ii + 1 {
-                                self.tmark[l][c] = self.tepoch;
+                                self.tmark[l][c] = te;
                             }
                         }
                     }
+                    has_island = true;
                     tbox = (tbox.0.min(bx0), tbox.1.min(by0), tbox.2.max(bx1), tbox.3.max(by1));
                 }
                 for t in &groups[gi].terms {
@@ -761,7 +810,9 @@ impl<'a> Router<'a> {
                         for l in 0..self.nl {
                             if t.layers & (1 << l) != 0 {
                                 let c = self.cell(x, y);
-                                self.tmark[l][c] = self.tepoch;
+                                self.tmark[l][c] = te;
+                                let cost = (self.pt(x, y).dist(t.pt) / self.g as f64 * STEP as f64) as u32;
+                                tree_nodes.push((Node { l: l as u8, x, y }, cost));
                                 anchors.insert(Node { l: l as u8, x, y }, t.pt);
                                 tbox = (tbox.0.min(x), tbox.1.min(y), tbox.2.max(x), tbox.3.max(y));
                             }
@@ -826,8 +877,39 @@ impl<'a> Router<'a> {
                 wins.push(full);
                 wins.dedup();
                 let tb = if tbox.0 > tbox.2 { None } else { Some(tbox) };
+                // The goal estimate measures distance to a bounding box, so it
+                // is only sharp when the goal is compact. A tree that has
+                // grown across the board is a poor goal and a fine start set:
+                // search from the tree to the group and turn the path round.
+                let area = |b: (i32, i32, i32, i32)| ((b.2 - b.0 + 1) as i64) * ((b.3 - b.1 + 1) as i64);
+                let reverse = !has_island && tb.is_some() && area(tbox) > 2 * area(sbox);
+                let mut goal_mark = te;
+                if reverse {
+                    self.tepoch += 1;
+                    goal_mark = self.tepoch;
+                    for &(n, _) in &sources {
+                        let c = self.cell(n.x, n.y);
+                        self.tmark[n.l as usize][c] = goal_mark;
+                    }
+                }
                 for win in wins {
-                    found = self.search(net, rc, &sources, win, tb, hard);
+                    let (ts, e0) = (std::time::Instant::now(), self.expansions);
+                    found = if reverse {
+                        self.search(net, rc, &tree_nodes, win, Some(sbox), goal_mark, hard).map(|mut p| {
+                            p.reverse();
+                            p
+                        })
+                    } else {
+                        self.search(net, rc, &sources, win, tb, goal_mark, hard)
+                    };
+                    if ts.elapsed().as_millis() > 300 {
+                        log::debug!(
+                            "octo: slow search net '{}' window {}x{} {} in {} ms, {}k expansions",
+                            self.board.nets[net as usize].name, win.2 - win.0 + 1, win.3 - win.1 + 1,
+                            if found.is_some() { "found" } else { "FAILED" },
+                            ts.elapsed().as_millis(), (self.expansions - e0) / 1000
+                        );
+                    }
                     if found.is_some() {
                         break;
                     }
@@ -841,7 +923,8 @@ impl<'a> Router<'a> {
                     let tail = anchors.get(&last).copied();
                     for n in &nodes {
                         let c = self.cell(n.x, n.y);
-                        self.tmark[n.l as usize][c] = self.tepoch;
+                        self.tmark[n.l as usize][c] = te;
+                        tree_nodes.push((*n, 0));
                         tbox = (tbox.0.min(n.x), tbox.1.min(n.y), tbox.2.max(n.x), tbox.3.max(n.y));
                     }
                     for n in nodes.iter().step_by(8) {
@@ -877,6 +960,9 @@ impl<'a> Router<'a> {
             self.stamp(ji, 1);
         }
         let mut rounds = 1;
+        // The fewest contested nets seen, and when: a negotiation that has
+        // stopped improving is left to the forbidden-sharing pass below.
+        let mut best = (usize::MAX, 0usize);
         loop {
             let mut todo = Vec::new();
             for ji in 0..n {
@@ -896,7 +982,10 @@ impl<'a> Router<'a> {
                     todo.len(), self.pres, t0.elapsed().as_secs_f64(), self.expansions / 1_000_000
                 );
             }
-            if todo.is_empty() || rounds >= self.params.max_rounds {
+            if todo.len() < best.0 {
+                best = (todo.len(), rounds);
+            }
+            if todo.is_empty() || rounds >= self.params.max_rounds || rounds - best.1 >= STALL_ROUNDS {
                 break;
             }
             self.pres = (self.pres as f64 * 1.5) as u32 + STEP / 4;
@@ -928,8 +1017,9 @@ impl<'a> Router<'a> {
             }
         }
         let unrouted = self.jobs.iter().map(|j| j.missing).sum();
+        let failed_nets = self.jobs.iter().filter(|j| j.missing > 0).map(|j| j.net).collect();
         let (tracks, vias) = self.copper();
-        Outcome { tracks, vias, rounds, unrouted }
+        Outcome { tracks, vias, rounds, unrouted, failed_nets }
     }
 
     /// Turn the routed grid paths into wires and vias, then tidy the wires.
