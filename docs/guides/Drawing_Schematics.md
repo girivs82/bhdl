@@ -87,6 +87,24 @@ Errors make the CLI exit non-zero and stamp the sheet `NOT VERIFIED`.
 
 Each script reproduces the checked-in layout byte for byte.
 
+## A first draft without anyone drawing
+
+```sh
+scripts/schematic_authoring/auto.sh <board>
+```
+
+`auto_layout.py` lays a board out from its brief with no model and no hand
+work, into `tests/scratch/auto/`. Every part with three or more pins
+becomes a box; each signal pin gets its own horizontal lane on which its
+resistors, capacitors and diodes are laid out; rows are spaced so lanes
+never cross; nets that reach another box end in a named label. The result
+verifies and reads correctly pin by pin, but it does not show the board's
+structure: a regulator's power path is broken into labels, there are no
+functional sheets, and every multi-pin part is a box. Use it as a
+starting point or a fallback, not as the finished drawing. It is a
+prototype in Python; the checker and renderer it relies on are the real
+ones.
+
 ## When the board changes
 
 The layout names parts and pins. After an edit to the board, run `draw.sh`
