@@ -2885,16 +2885,48 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                 n.pins.len() >= 2 && routed && !stamped_idx.contains(&i)
             })
             .collect();
-        let kept: Vec<Route> = final_routes
+        let mut kept: Vec<Route> = final_routes
             .iter()
             .enumerate()
             .map(|(i, r)| if wanted[i] { Route::empty(r.net_id) } else { r.clone() })
             .collect();
+        // 5.25 PIN STRAPS on signal-layer pour nets, laid BEFORE the
+        // router runs. The router leaves two pads of a pour net
+        // unjoined when the fill covers both. For neighbouring pins of
+        // one part (an op-amp follower's output and inverting input)
+        // that fill is a sliver between the pads, and the router is
+        // free to thread another net through the gap, which severs it
+        // (measured, mixer seed 1: a ground track between U25 IN_B_N
+        // and OUT_B left OUT_B with no legal way back). A hand layout
+        // ties such pins with a short direct track first; so does
+        // this, and the router then sees the strap as that net's
+        // existing copper.
+        let straps = pour_pin_straps(&board, &mut kept, &wanted);
+        if straps > 0 {
+            info!("pour pin straps: {straps} neighbouring pad pair(s) tied by a direct track");
+        }
         match routing::octo::route_board(&board, &kept, &wanted) {
             Ok(new_routes) => {
                 for (i, r) in new_routes.into_iter().enumerate() {
                     if wanted[i] {
                         final_routes[i] = r;
+                        // The router returns only what it added; the
+                        // straps it joined onto come back in with it.
+                        for sg in kept[i].segments.iter() {
+                            let route = &mut final_routes[i];
+                            if route.path_spans.is_empty() && !route.segments.is_empty() {
+                                route.segments.push(sg.clone());
+                            } else {
+                                commit_escape(
+                                    route,
+                                    &[sg.start, sg.end],
+                                    sg.layer,
+                                    sg.width_mm,
+                                    None,
+                                    &board.nets[i].name,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2902,6 +2934,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    probe_seg_at(&board, &final_routes, "before 5.4.");
     // 5.4. COMPLETION: pass 1 is via-less and pass 2 only takes nets
     // with NO copper — a net that reached some sinks on the pin layer
     // but has a sink unreachable without vias (a back-side pad) stays
@@ -2909,6 +2942,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     // Extend every incomplete non-plane net with vias allowed.
     completion_pass(&board, &mut final_routes);
 
+    probe_seg_at(&board, &final_routes, "before 5.45.");
     // 5.45. Prune UNUSED exit stubs on stamped nets: a certified
     // boundary stub completion didn't adopt ends in bare copper (the
     // oracle's track_dangling). Iteratively drop segments with a FREE
@@ -3008,6 +3042,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    probe_seg_at(&board, &final_routes, "before 5.5.");
     // 5.5. Via drops for plane-assigned nets: through-hole barrels
     // pierce their plane directly; each SURFACE pad gets a short stub
     // to a legally-sited via. A pad with no legal site within reach
@@ -3019,6 +3054,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    probe_seg_at(&board, &final_routes, "before 5.9.");
     // 5.9. Geometric validation with RECOVERY: a ripped net is not
     // abandoned — it gets rerouted (vias allowed) on a grid where all
     // surviving copper's footprint is blocked, then re-validated. Up to
@@ -3267,6 +3303,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    probe_seg_at(&board, &final_routes, "before 5.92.");
     // 5.92. Plane-drop REPAIR: recovery's new copper can have made an
     // original drop site illegal (validator amputates the stub), and
     // plane nets are excluded from tree recovery — re-run the drop pass
@@ -3289,6 +3326,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    probe_seg_at(&board, &final_routes, "before 5.93.");
     // 5.93. POUR ISLAND STITCH: a signal-layer pour shares its layer
     // with routed copper, and the emission's voids can sever the fill
     // into islands whose anchors then ship disconnected (the pour
@@ -3308,6 +3346,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    probe_seg_at(&board, &final_routes, "before 5.93.");
     // 5.93. Completion RE-RUN: the recovery loop's final validate can
     // dangle-TRIM copper without counting as a rip (rips are what gate
     // another round), leaving a sink disconnected with no repair.
@@ -3322,6 +3361,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    probe_seg_at(&board, &final_routes, "before 5.94.");
     // 5.94. MEANDERS: length-match skew above the limit gets serpentine
     // length added to the SHORT member — one meander at a time, each
     // wrapped in a full-snapshot transaction: the validator judges the
@@ -3344,6 +3384,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    probe_seg_at(&board, &final_routes, "before 5.95.");
     // 5.95. 45° corner mitering (verified post-pass) + one final
     // guarantee round: any miter the local check mis-judged is
     // amputated/trimmed by the validator like all copper.
@@ -3394,6 +3435,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    probe_seg_at(&board, &final_routes, "before 6.");
     // 6. DRC
     if std::env::var("BHDL_PNR_DEBUG_CLEARANCE").is_ok() {
         debug_check_foreign_pads(&board, &final_routes, "final");
@@ -3428,6 +3470,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     );
 
 
+    probe_seg_at(&board, &final_routes, "before 5.97.");
     // 5.97. M2 OFF-GRID ESCAPE — the LAST routing pass, after every
     // validate: the 2-layer tail's sinks die when final validates
     // amputate grid-built extensions with no repair stage after. The
@@ -3453,6 +3496,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     }
 
     via_anchor_check(&board, &final_routes, "post-5.97");
+    probe_seg_at(&board, &final_routes, "before 5.99.");
     // 5.99. PART NUDGE — placement relief with routing feedback for
     // whatever the exact ladder still can't reach.
     {
@@ -3463,6 +3507,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     }
 
     via_anchor_check(&board, &final_routes, "post-nudge");
+    probe_seg_at(&board, &final_routes, "before 5.995.");
     // 5.995. PLANE SURFACE RESCUE — drop-less plane pads join their
     // net over surface copper (the ladder skips plane nets; a pad
     // outside its split-region band had no mechanism at all).
@@ -3475,6 +3520,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
 
     via_anchor_check(&board, &final_routes, "post-rescue");
     probe_dangling_vias(&board, &final_routes, "post-5.995-rescue");
+    probe_seg_at(&board, &final_routes, "before 5.996.");
     // 5.996. FINAL ORPHAN SWEEP (after every copper-moving pass): copper-moving passes (shove, miter,
     // strip) can strand short parentless fragments after the last
     // validate — the oracle reads them as track_dangling. KiCad
@@ -4715,6 +4761,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             info!("final orphan sweep: {pruned} stranded fragment(s) pruned");
 
     probe_dangling_vias(&board, &final_routes, "post-5.996-sweep");
+    probe_seg_at(&board, &final_routes, "before 5.997.");
     // 5.997. POST-SWEEP PLANE RESCUE: the sweeps above run AFTER the
     // surface rescue, so a pad whose serving copper they trimmed
     // (amputation spurs, covered duplicates) ends the pipeline
@@ -4734,6 +4781,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     }
 
     probe_dangling_vias(&board, &final_routes, "pre-5.9985");
+    probe_seg_at(&board, &final_routes, "before 5.9985.");
     // 5.9985. REGION FOLLOWS THE NET'S OWN COPPER: a shaped pour
     // region comes from PIN clusters at 4.99 — before routing — so
     // trunks that wander between clusters end up outside it, and
@@ -6115,6 +6163,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
     probe_dangling_vias(&board, &final_routes, "pre-metrics");
+    probe_seg_at(&board, &final_routes, "pre-metrics");
     let pour_defects = pour_defect_count(&board, &final_routes) + pour_bridge_residual;
     if pour_defects > 0 {
         info!("pour defects (trial currency): {pour_defects}");
@@ -9085,6 +9134,26 @@ fn signal_free_end_trim(board: &Board, final_routes: &mut [Route]) -> usize {
 
 /// PROBE census: vias with no segment contact on one of their
 /// layers — the shipping via_dangling shape. Log-only.
+/// Stage probe: with BHDL_PNR_PROBE_SEG="x,y", name every track that
+/// passes within 0.2mm of that point, at each stage it is called from.
+fn probe_seg_at(board: &Board, final_routes: &[Route], tag: &str) {
+    let Some((px, py)) = std::env::var("BHDL_PNR_PROBE_SEG").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?))
+    }) else {
+        return;
+    };
+    let mut hits: Vec<String> = Vec::new();
+    for (ni, r) in final_routes.iter().enumerate() {
+        for sg in &r.segments {
+            if geom::point_segment_dist((px, py), sg.start, sg.end) < 0.2 {
+                hits.push(format!("'{}' l{}", board.nets[ni].name, sg.layer));
+            }
+        }
+    }
+    log::info!("[probe-seg] {tag}: {}", if hits.is_empty() { "none".to_string() } else { hits.join(", ") });
+}
+
 fn probe_dangling_vias(board: &Board, final_routes: &[Route], tag: &str) {
     if std::env::var("BHDL_PNR_PROBE").is_err() {
         return;
@@ -12880,6 +12949,106 @@ fn try_channel_transfer(
         out.push((snet_id, t));
     }
     Some(out)
+}
+
+/// Tie neighbouring same-net pads of one part with a direct track, on
+/// nets that live on a signal-layer pour. "Neighbouring" is scale-free:
+/// surface pads on the same face whose edge-to-edge gap is no more than
+/// the smaller pad's long side (pins next to each other in a row, not
+/// the opposite row). A pair already joined by one track is left alone,
+/// and so is a pair whose straight link is not clear of foreign copper.
+fn pour_pin_straps(board: &Board, final_routes: &mut [Route], wanted: &[bool]) -> usize {
+    let mut added = 0usize;
+    let last = board.layer_stack.layers.len().saturating_sub(1);
+    for ni in 0..board.nets.len() {
+        if !wanted.get(ni).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(pl) = board.nets[ni].plane_layer else { continue };
+        if board.layer_stack.layers.get(pl).map(|l| l.kind)
+            != Some(crate::types::LayerKind::Signal)
+        {
+            continue;
+        }
+        let net_id = board.nets[ni].id;
+        let mut links: Vec<((f64, f64), (f64, f64), usize)> = Vec::new();
+        for comp in &board.components {
+            let layer = match comp.side {
+                BoardSide::Top => 0usize,
+                BoardSide::Bottom => last,
+            };
+            let (co, sn) = (comp.theta.cos(), comp.theta.sin());
+            let quarter =
+                ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2);
+            // (centre, half extents) of this net's surface pads.
+            let pads: Vec<((f64, f64), (f64, f64))> = comp
+                .pins
+                .iter()
+                .filter(|p| !p.unplaced && p.net == Some(net_id))
+                .filter_map(|p| {
+                    let pd = p.pad.as_ref()?;
+                    if pd.drill_mm.is_some() {
+                        return None;
+                    }
+                    let (hx, hy) = if quarter == 1 {
+                        (pd.height_mm / 2.0, pd.width_mm / 2.0)
+                    } else {
+                        (pd.width_mm / 2.0, pd.height_mm / 2.0)
+                    };
+                    Some((
+                        (comp.x + p.dx * co - p.dy * sn, comp.y + p.dx * sn + p.dy * co),
+                        (hx, hy),
+                    ))
+                })
+                .collect();
+            for a in 0..pads.len() {
+                for b in a + 1..pads.len() {
+                    let ((ax, ay), (ahx, ahy)) = pads[a];
+                    let ((bx, by), (bhx, bhy)) = pads[b];
+                    let gx = ((ax - bx).abs() - ahx - bhx).max(0.0);
+                    let gy = ((ay - by).abs() - ahy - bhy).max(0.0);
+                    let gap = gx.hypot(gy);
+                    let reach = ahx.max(ahy).min(bhx.max(bhy));
+                    if gap <= reach {
+                        links.push(((ax, ay), (bx, by), layer));
+                    }
+                }
+            }
+        }
+        if links.is_empty() {
+            continue;
+        }
+        let width = final_routes[ni]
+            .segments
+            .iter()
+            .map(|sg| sg.width_mm)
+            .fold(f64::INFINITY, f64::min);
+        let width = if width.is_finite() { width } else { board.config.min_trace_width_mm };
+        for (a, b, layer) in links {
+            let near = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).hypot(p.1 - q.1) < 0.01;
+            let joined = final_routes[ni].segments.iter().any(|sg| {
+                sg.layer == layer
+                    && ((near(sg.start, a) && near(sg.end, b))
+                        || (near(sg.start, b) && near(sg.end, a)))
+            });
+            if joined {
+                continue;
+            }
+            let idx = geom::ClearanceIndex::build(board, final_routes, Some(net_id));
+            if idx.first_conflict(a, b, width, layer, net_id).is_some() {
+                continue;
+            }
+            drop(idx);
+            let route = &mut final_routes[ni];
+            if route.path_spans.is_empty() && !route.segments.is_empty() {
+                route.segments.push(RouteSegment { layer, start: a, end: b, width_mm: width });
+            } else {
+                commit_escape(route, &[a, b], layer, width, None, &board.nets[ni].name);
+            }
+            added += 1;
+        }
+    }
+    added
 }
 
 /// A certified channel solve, in BOARD coordinates: the reference
