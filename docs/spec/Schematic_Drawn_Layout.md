@@ -125,7 +125,14 @@ outside the body.
 with a different `unit` each time (a dual op-amp as `U6A`, `U6B`). The
 units are the `part` blocks of the part's symbol; a unit the part does not
 declare is an error. For a part without units, `unit` is only the letter
-after the reference and each placement gives its own `pins`.
+after the reference and each placement gives its own `pins`. A unit name
+longer than one letter is written after a dash (`U1-PWR`, `U1-PA`): a
+high-pin-count part is drawn as a supply unit, a system unit and one unit
+per port, on as many sheets as it needs (see `STM32F103Vx` in the stdlib
+and `test_stm32_vb_panel.bhdl.sch.json`).
+
+**Unconnected pins.** A drawn pin that the netlist leaves unconnected is
+marked with a small × at its end. Nothing in the layout asks for it.
 
 **Overview sheet.** A sheet may hold `blocks`: other sheets drawn as
 boxes. This is how the top-level block diagram is made, normally as the

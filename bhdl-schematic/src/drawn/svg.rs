@@ -10,6 +10,7 @@ const STYLE: &str = r#"
 .grp{fill:#f3f6fb;fill-opacity:.45;stroke:#5b6f95;stroke-width:.9;stroke-dasharray:7 4}
 .w{stroke:#12733a;stroke-width:1.5;fill:none;stroke-linecap:square}
 .j{fill:#12733a}
+.nc{stroke:#1a4fa0;stroke-width:1.2;fill:none}
 .s{stroke:#8a1f1f;stroke-width:1.5;fill:none;stroke-linecap:round;stroke-linejoin:round}
 .b{stroke:#8a1f1f;stroke-width:1.5;fill:#fff8d6;stroke-linejoin:round}
 .g{stroke:#8a1f1f;stroke-width:1.5;fill:none;stroke-linecap:round}
@@ -91,6 +92,13 @@ pub fn render(doc: &Resolved) -> Vec<(String, String)> {
                     }
                 }
                 o.push_str("</g>\n");
+            }
+            for x in &sheet.no_connects {
+                let (cx, cy) = (x.0 as f64 * G, x.1 as f64 * G);
+                o.push_str(&format!(
+                    "<path class=\"nc\" d=\"M{} {}L{} {}M{} {}L{} {}\"/>\n",
+                    n(cx - 3.0), n(cy - 3.0), n(cx + 3.0), n(cy + 3.0), n(cx - 3.0), n(cy + 3.0), n(cx + 3.0), n(cy - 3.0)
+                ));
             }
             for j in &sheet.junctions {
                 o.push_str(&format!("<circle class=\"j\" cx=\"{}\" cy=\"{}\" r=\"2.6\"/>\n", n(j.0 as f64 * G), n(j.1 as f64 * G)));

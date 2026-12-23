@@ -92,6 +92,8 @@ pub struct RSheet {
     pub parts: Vec<RPart>,
     pub segs: Vec<(P, P)>,
     pub junctions: Vec<P>,
+    /// Ends of drawn pins that the netlist leaves unconnected (marked ×).
+    pub no_connects: Vec<P>,
     pub flags: Vec<RFlag>,
     pub texts: Vec<RText>,
 }
@@ -411,6 +413,9 @@ fn resolve_with(layout: &DrawnLayout, view: &NetView, real: &NetView, lib: &Symb
                             "{}: pins {:?} are drawn as one pin but sit on different nets",
                             place.inst, pin.names
                         ));
+                    }
+                    if nets.len() == 1 && nets.contains(&None) {
+                        sheet.no_connects.push((pin.at[0], pin.at[1]));
                     }
                     for n in &pin.names {
                         if pin_at.insert((place.inst.clone(), n.clone()), (si, (pin.at[0], pin.at[1]))).is_some() {
@@ -810,7 +815,11 @@ fn part_texts(
 ) {
     let b = [sym.body[0] * G, sym.body[1] * G, sym.body[2] * G, sym.body[3] * G];
     let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-    let refdes = format!("{}{}", inst.refdes, place.unit.as_deref().unwrap_or(""));
+    // "U6A" for a lettered unit, "U1-PWR" for a named one.
+    let refdes = match place.unit.as_deref() {
+        Some(u) if u.chars().count() > 1 => format!("{}-{u}", inst.refdes),
+        u => format!("{}{}", inst.refdes, u.unwrap_or("")),
+    };
     let value = if sym.is_box || sym.terminals >= 3 {
         // An IC is named by its part; a value ("5V") only qualifies it.
         let part = inst.hints.get("part_no").cloned().unwrap_or_else(|| inst.entity.clone());
@@ -855,7 +864,7 @@ fn part_texts(
         let below = mode == Some("below");
         let y = if below { b[3] + 14.0 } else { b[1] - 6.0 };
         put(b[0], y, &refdes, Anchor::Start, "ref");
-        put(b[0] + refdes.chars().count() as f64 * 10.5 * glyph_em("ref") + 7.0, y, &value, Anchor::Start, "val");
+        put(b[0] + refdes.chars().count() as f64 * 10.5 * glyph_em("ref") * 1.12 + 7.0, y, &value, Anchor::Start, "val");
         return;
     }
     if !sym.labels.is_empty() {
