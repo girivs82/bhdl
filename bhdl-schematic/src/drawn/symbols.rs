@@ -650,6 +650,7 @@ mod tests {
                 entity: "Unknown".into(),
                 value: String::new(),
                 parent: None,
+                decouples: None,
                 hints: BTreeMap::new(),
                 attrs: BTreeMap::new(),
                 pins: BTreeMap::new(),

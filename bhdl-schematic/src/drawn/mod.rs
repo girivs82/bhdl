@@ -26,11 +26,15 @@
 pub mod auto;
 pub mod brief;
 pub mod engine;
+pub mod hints;
+pub mod join;
 pub mod layout;
 pub mod svg;
 pub mod symbols;
 
-pub use auto::auto_layout;
+pub use auto::{auto_layout, auto_layout_with};
+pub use hints::Hints;
+pub use join::join_neighbours;
 pub use brief::{net_view, NetView};
 pub use engine::{resolve, Report, Resolved};
 pub use layout::DrawnLayout;

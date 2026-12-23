@@ -325,6 +325,17 @@ enum Commands {
         #[arg(long)]
         auto_layout: bool,
 
+        /// Layout hints for the automatic layout: sheet grouping and order,
+        /// pin sides, supply nets, decoupling owners, net names. Defaults
+        /// to `<board>.bhdl.hints.json` beside the source when present.
+        #[arg(long, value_name = "JSON")]
+        hints: Option<PathBuf>,
+
+        /// Write the request to give a language model (or a person) for a
+        /// hints file: the format, the board, and what the rules chose.
+        #[arg(long, value_name = "FILE")]
+        hints_prompt: Option<PathBuf>,
+
         /// Write the automatic layout here as a layout file,
         /// a starting point to edit by hand.
         #[arg(long, value_name = "JSON")]
@@ -825,8 +836,8 @@ async fn main() -> Result<()> {
             run_safety(&source_file, &input_content, &cli.input, cli.no_elaborate, baseline, update_baseline, json, fmeda, report).await?;
         }
         
-        Some(Commands::Visualize { output, json, v4, svg_v4, binder, brief, layout, drawn, auto_layout, save_layout }) => {
-            let drawn_opts = DrawnOpts { brief, layout, drawn, auto_layout, save_layout, document: !json && !v4 };
+        Some(Commands::Visualize { output, json, v4, svg_v4, binder, brief, layout, drawn, auto_layout, hints, hints_prompt, save_layout }) => {
+            let drawn_opts = DrawnOpts { brief, layout, drawn, auto_layout, hints, hints_prompt, save_layout, document: !json && !v4 };
             run_visualization(&source_file, &input_content, output, json, &cli.input, svg_v4.as_deref(), binder.as_deref(), cli.no_elaborate, &drawn_opts).await?;
         }
         
@@ -4900,6 +4911,8 @@ struct DrawnOpts {
     layout: Option<PathBuf>,
     drawn: Option<PathBuf>,
     auto_layout: bool,
+    hints: Option<PathBuf>,
+    hints_prompt: Option<PathBuf>,
     save_layout: Option<PathBuf>,
     /// The drawn sheets are the command's HTML output (the default).
     document: bool,
@@ -4935,8 +4948,8 @@ fn run_drawn(
         );
     }
     if opts.drawn.is_none() && !opts.document {
-        if opts.layout.is_some() || opts.auto_layout || opts.save_layout.is_some() {
-            anyhow::bail!("--layout, --auto-layout and --save-layout draw the sheets; they cannot be used with --json or --v4 unless --drawn <SVG> says where the sheets go");
+        if opts.layout.is_some() || opts.auto_layout || opts.save_layout.is_some() || opts.hints.is_some() || opts.hints_prompt.is_some() {
+            anyhow::bail!("--layout, --auto-layout, --hints and --save-layout draw the sheets; they cannot be used with --json or --v4 unless --drawn <SVG> says where the sheets go");
         }
         return Ok(None);
     }
@@ -4951,13 +4964,41 @@ fn run_drawn(
     if opts.auto_layout && opts.layout.is_some() {
         anyhow::bail!("--layout and --auto-layout cannot be used together");
     }
+    if (opts.hints.is_some() || opts.hints_prompt.is_some()) && !automatic {
+        anyhow::bail!("--hints and --hints-prompt go with the automatic layout, but {} exists; add --auto-layout", layout_path.display());
+    }
     if opts.save_layout.is_some() && !automatic {
         anyhow::bail!("--save-layout writes the automatic layout, but {} exists; add --auto-layout", layout_path.display());
     }
     let layout: bhdl_schematic::drawn::DrawnLayout = if automatic {
         let why = if opts.auto_layout { "--auto-layout" } else { "no layout file" };
         println!("  {} {why}: laying the board out automatically", "→".cyan());
-        let layout = bhdl_schematic::drawn::auto_layout(&view);
+        let hints_path = opts.hints.clone().or_else(|| {
+            let mut p = source_path.as_os_str().to_owned();
+            p.push(".hints.json");
+            Some(PathBuf::from(p)).filter(|p| p.exists())
+        });
+        let applied = match &hints_path {
+            Some(path) => {
+                let text = fs::read_to_string(path).map_err(|e| anyhow::anyhow!("cannot read hints {}: {e}", path.display()))?;
+                let hints = bhdl_schematic::drawn::Hints::parse(&text).map_err(|e| anyhow::anyhow!("hints {}: {e}", path.display()))?;
+                let applied = hints.apply(&view);
+                println!("    {} hints: {} ({} ignored)", "→".cyan(), path.display(), applied.notes.len());
+                for n in &applied.notes {
+                    println!("    {} hint ignored: {n}", "warning:".yellow());
+                }
+                applied
+            }
+            None => Default::default(),
+        };
+        if let Some(path) = &opts.hints_prompt {
+            // The prompt shows what the rules choose on their own.
+            let plain = bhdl_schematic::drawn::auto_layout(&view);
+            fs::write(path, bhdl_schematic::drawn::hints::prompt(&view, &plain))?;
+            println!("    {} hints prompt: {}", "→".cyan(), path.display());
+        }
+        let layout = bhdl_schematic::drawn::auto_layout_with(&view, &applied);
+        let layout = bhdl_schematic::drawn::join_neighbours(layout, &view, &library);
         if let Some(path) = &opts.save_layout {
             fs::write(path, serde_json::to_string_pretty(&layout)?)?;
             println!("    {} layout saved: {}", "→".cyan(), path.display());
@@ -5007,7 +5048,7 @@ fn run_drawn(
         // Asked for by name, a drawing that is wrong is a failure. As the
         // default document it must not be handed over as the schematic:
         // the previous generator's document is written instead.
-        if opts.drawn.is_some() || opts.layout.is_some() || opts.auto_layout || opts.save_layout.is_some() {
+        if opts.drawn.is_some() || opts.layout.is_some() || opts.auto_layout || opts.save_layout.is_some() || opts.hints.is_some() {
             anyhow::bail!("drawn schematic does not match the netlist ({} errors)", doc.report.errors.len());
         }
         let what = if automatic { "the automatic layout".to_string() } else { format!("layout {}", layout_path.display()) };

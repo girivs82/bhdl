@@ -84,7 +84,7 @@ symbol NE555 {
 // The timing cap charges between 1/3 and 2/3 VCC — its real peak is
 // 2/3·VCC, stamped into the stress ledger so cap voltage-rating
 // sign-off grades against physics, not guesswork.
-entity NE555Astable(ra: resistance = 4.7kΩ, rb: resistance = 100kΩ, ct: capacitance = 10µF) {
+entity NE555Astable(ra: resistance = 4.7kΩ, rb: resistance = 100kΩ, ct: capacitance = 10µF) as design {
     pin VCC: power in;
     pin GND: ground;
     pin OUT: signal out;

@@ -134,10 +134,13 @@ The rules:
 - A ferrite, inductor or fuse between two supply rails is drawn in line
   with a supply symbol at each end. A test point stands on its net's lane.
 - A two-pin connector or IC is a box, not a two-terminal symbol.
-- A decoupling capacitor is drawn in the cell of the part it belongs to:
-  the part whose name it shares (`u1_c1`, `c_gate`), the part it sits
+- A decoupling capacitor is drawn in the cell of the part it belongs to.
+  What the board says comes first: `near <part>` in a `decoupling` block
+  or a `decouple <part>` statement (the brief carries it as `decouples`).
+  Then the part whose name it shares (`u1_c1`, `c_gate`), the part it sits
   inside, the only IC on its rail, or the one regulator that makes the
-  rail (up to six). Others form a bank per rail.
+  rail. Capacitors the board declares `distributed`, and those nothing
+  places, form a bank per rail.
 - Feedback around an op-amp (an input tied to the output, or parts from
   the output back to an input) is drawn around the symbol.
 - Any other net that reaches another anchor ends in a named label.
@@ -165,10 +168,11 @@ spots:
 
 - A net that visits three or more parts in different cells is a label on
   all but one of them.
-- A decoupling capacitor is drawn with a part only when the board says
-  which: it shares the part's name, sits inside it, or the part is the only
-  IC on the rail or the one regulator that makes it. The others stand in a
-  bank per rail.
+- A decoupling capacitor on a rail several ICs share is drawn with one of
+  them only when the board says which (`near <part>`, `decouple <part>`,
+  or a shared name). Otherwise it stands in a bank for the rail: 45 of the
+  501 capacitors on these boards, besides 34 declared `distributed`.
+  `near <two-pin part>` is not followed yet.
 - Boxes are as tall as their lanes need, not as their pins need, so sheets
   have a lot of empty space.
 - Signal flow is not ordered: an input can end up on the right.
@@ -178,6 +182,69 @@ spots:
 - A test point on a supply rail sits apart from it.
 
 Use it as a starting point or a fallback, not as the finished drawing.
+
+## Blocks, and wires between groups
+
+A block of the board's hierarchy is drawn as the parts inside it, not as a
+part of its own: an entity declared `as design`, or one whose every pin is
+`virtual` (the rule ERC and place-and-route use). The brief lists these
+under `blocks`. An entity with an `expansion` that is neither is still
+taken for a part and drawn beside its own contents; declare it `as design`.
+
+On a sheet the groups stand in the order the signals flow, and a net that
+only joins two neighbouring groups is drawn as a wire between them instead
+of two names (`drawn::join`). Every such wire is tried against the checker
+and kept only when the sheet still matches the netlist with no new
+warning or crossing.
+
+The last part of a chain goes on in line to its rail when nothing else is
+on its net (an LED after its resistor), so a row of such chains takes a
+row each. Short groups stack in columns beside a tall one. A test point on
+a supply rail stands on the rail where a regulator makes it.
+
+## Hints: the judgement calls, without the drawing
+
+The automatic layout cannot know what a circuit is for. A hints file tells
+it, and nothing else: no coordinates, no wires.
+
+```json
+{
+  "sheets": [ { "title": "555 blinker, gated LED", "parts": ["J1", "blinker_timer", "gate"] } ],
+  "sides": { "U1.RESET": "left" },
+  "rails": ["VCC_5V"],
+  "grounds": ["AGND"],
+  "decouples": { "c_555": "blinker_timer" },
+  "names": { "auto_blinker_OUT": "BLINK" }
+}
+```
+
+- `sheets`: the sheets in order, and on each its main parts (ICs,
+  connectors, transistors) left to right. Parts not named keep the sheets
+  the rules give them.
+- `sides`: the side of its IC a pin is drawn on.
+- `rails`, `grounds`: nets to draw with a supply or ground symbol.
+- `decouples`: the part a capacitor is drawn with.
+- `names`: the name a net is shown under.
+
+Parts are named by instance or by reference designator. Every key is
+optional. `<board>.bhdl.hints.json` beside the board is picked up by
+itself; `--hints <file>` names another.
+
+The layout still draws by rule and the checker still proves the result, so
+a hint can make a drawing read better or worse but cannot make it wrong.
+Anything in the file that does not fit the board is reported and ignored.
+
+That makes the file small enough for a language model to write, including
+a small one run locally:
+
+```sh
+bhdl board.bhdl visualize --auto-layout --hints-prompt prompt.txt   # the request: format, board, what the rules chose
+ollama run <model> < prompt.txt > board.bhdl.hints.json              # any model, any runner
+bhdl board.bhdl visualize -o board.html                              # drawn with the hints, checked
+```
+
+The answer may be wrapped in prose or a code fence; the outermost `{ … }`
+is read. BHDL does not call a model itself.
 
 ## When the board changes
 

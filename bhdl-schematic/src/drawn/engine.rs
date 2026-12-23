@@ -308,6 +308,7 @@ pub fn resolve(layout: &DrawnLayout, view: &NetView, lib: &SymbolLibrary) -> Res
             entity: format!("sheet {}", si + 1),
             value: String::new(),
             parent: None,
+            decouples: None,
             hints: BTreeMap::new(),
             attrs: BTreeMap::new(),
             pins,
