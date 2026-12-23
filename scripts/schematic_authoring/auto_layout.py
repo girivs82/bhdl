@@ -19,6 +19,11 @@ Method ("banded fan-out"):
 * A net that reaches another anchor ends in a named label instead of a
   wire. Parts between two rails (decoupling) form a bank under the anchor
   whose name they share, or on a last sheet.
+* Power flow: a regulator, converter or protection IC takes its supply on
+  the left and delivers on the right. A supply pin's lane carries that
+  part's own input or output capacitors and ends in the rail's symbol; an
+  inductor, ferrite or fuse from a switch node to a rail sits in line, so
+  the path reads input, IC, inductor, output.
 * Cells (an anchor with its lanes and banks) are packed onto sheets in
   rows, related instance names next to each other.
 """
@@ -30,6 +35,9 @@ from sch_author import Sheet, dumps
 
 SHEET_W, SHEET_H = 230, 150      # packing limits, grid units
 TAP = 10                         # spacing of parts hanging off a lane
+POWER_STAGE = ('regulator', 'protection_ic', 'load_switch', 'converter')
+SERIES_POWER = ('inductor', 'ferrite_bead', 'fuse')
+INPUT_PIN = re.compile(r'^(V?IN\d*|VBUS|VCC\d*|VDD\d*|PVIN|AVIN|EN\d*|UVLO|OVP|OVLO|RT|SS|MODE|SYNC|ILIM|COMP)$', re.I)
 
 
 def natural(s):
@@ -98,7 +106,29 @@ class Layouter:
         return (p1, p2, n2, True) if n1 == net else (p2, p1, n1, False)
 
     # ── one lane ──
-    def lane(self, cell, net, ref, s, anchor_pins):
+    def rail_tail(self, cell, net, pt, main, cursor, owner):
+        """Finish a lane that has arrived on supply rail `net`: hang the
+        owner's own capacitors on that rail, then the rail's symbol."""
+        down = 1
+        for c in [c for c in self.decaps.get(owner, {}).get(net, []) if c not in self.placed]:
+            self.placed.add(c)
+            pn, po, other, first = self.ends(c, net)
+            x = cursor + 4
+            cell.parts.append(dict(inst=c, at=pt(x, 5), rot=90 if first else 270))
+            main.append(pt(x))
+            cell.wires.append([pt(x), '%s.%s' % (c, pn)])
+            if self.is_gnd(other):
+                cell.flags.append(dict(at='%s.%s' % (c, po), net=other, len=1))
+            else:
+                cell.flags.append(dict(at='%s.%s' % (c, po), net=other, style='label', dir='down', len=1))
+            cursor, down = x + TAP - 4, 12
+        cursor += 4
+        main.append(pt(cursor))
+        cell.wires.append(main)
+        cell.flags.append(dict(at=pt(cursor), net=net, len=3))
+        return cursor + 4, 7, down
+
+    def lane(self, cell, net, ref, s, anchor_pins, owner=None, own_nets=()):
         """Lay the two-pin parts of `net` along a lane leaving pin `ref`
         towards `s` (+1 right, -1 left). Returns (length, up, down)."""
         pt = lambda dx, dy=0: ref if dx == 0 and dy == 0 else '%s@%d,%d' % (ref, s * dx, dy)
@@ -106,6 +136,8 @@ class Layouter:
         cursor, up, down = 0, 1, 1
         main = [ref]
         drawn = len(anchor_pins)
+        if owner and net in self.rail and not self.is_gnd(net):
+            return self.rail_tail(cell, net, pt, main, 0, owner)
         if net in self.owned or net in self.rail:
             cell.flags.append(dict(at=ref, net=net, style='label', dir=side, len=3))
             return 3 + self.label_len(net), up, down
@@ -113,9 +145,17 @@ class Layouter:
         while True:
             cands = [c for c in self.on_net.get(net, []) if c not in self.placed and not self.is_bank(c)]
             hang, inline = [], []
+            feed = None
             for c in cands:
-                (inline if self.ends(c, net)[2] not in self.rail and self.ends(c, net)[2] else hang).append(c)
-            cont = next((c for c in inline if self.ends(c, net)[2] not in self.owned), inline[0] if inline else None)
+                other = self.ends(c, net)[2]
+                if owner and feed is None and other in self.rail and not self.is_gnd(other) and self.inst[c].get('class') in SERIES_POWER:
+                    feed = c
+                elif other and other not in self.rail:
+                    inline.append(c)
+                else:
+                    hang.append(c)
+            free = lambda c: self.ends(c, net)[2] not in self.owned and self.ends(c, net)[2] not in own_nets
+            cont = feed or next((c for c in inline if free(c)), inline[0] if inline else None)
             spurs = [c for c in inline if c != cont]
             for c in hang + spurs:
                 pn, po, other, first = self.ends(c, net)
@@ -156,7 +196,10 @@ class Layouter:
             main = ['%s.%s' % (cont, po)]
             cursor = cx + 3
             net, drawn = other, 1
-            if net in self.owned:
+            if cont == feed:
+                ln, u, d = self.rail_tail(cell, net, pt, main, cursor, owner)
+                return ln, max(up, u), max(down, d)
+            if net in self.owned or net in own_nets:
                 cursor += 3
                 main.append(pt(cursor))
                 cell.wires.append(main)
@@ -189,7 +232,12 @@ class Layouter:
             names = [p for p, _ in pins]
             entry = (names[0] if len(names) == 1 else '%s=%s' % (self.shown(net) if net in self.rail else '/'.join(names), ','.join(names)), net, names)
             dirs = {d for _, d in pins}
-            if net in self.rail:
+            stage = any(k in i.get('class', '') for k in POWER_STAGE)
+            if stage and not (net in self.rail and self.is_gnd(net)):
+                # A power stage reads left to right: supply and control
+                # in on the left, switch node and output on the right.
+                (left if all(INPUT_PIN.match(n) for n in names) else right).append(entry)
+            elif net in self.rail:
                 (bottom if self.is_gnd(net) else top).append(entry)
             elif dirs == {'in'}:
                 left.append(entry)
@@ -209,11 +257,26 @@ class Layouter:
         left += free[:want_left]
         right += free[want_left:]
 
+        if any(k in i.get('class', '') for k in POWER_STAGE):
+            # The supply pin heads the left side, an output rail the right.
+            left.sort(key=lambda e: e[1] not in self.rail)
+            right.sort(key=lambda e: e[1] not in self.rail)
+        # Lanes are built busiest net first, so that a net is drawn on the
+        # pin that sits on it and not reached through a neighbour's part.
+        own_nets = {e[1] for e in left + right}
+        built = {}
+        busy = lambda e: -len([c for c in self.on_net.get(e[1], []) if not self.is_bank(c)])
+        for s, entries in ((-1, left), (1, right)):
+            for e in entries:
+                built[e[0]] = None
+        for e, s in sorted([(e, -1) for e in left] + [(e, 1) for e in right], key=lambda es: busy(es[0])):
+            sub = Cell(name)
+            built[e[0]] = (sub,) + tuple(self.lane(sub, e[1], '%s.%s' % (name, e[2][0]), s, e[2], name, own_nets - {e[1]}))
+
         def side_rows(entries, s):
             rows, y, prev_down, length = [], 0, 0, 0
             for label, net, names in entries:
-                sub = Cell(name)
-                ln, up, down = self.lane(sub, net, '%s.%s' % (name, names[0]), s, names)
+                sub, ln, up, down = built[label]
                 step = max(2, even(prev_down + up)) if rows else max(2, even(up + (2 if top else 0)))
                 rows += [''] * (step // 2 - 1) + [label]
                 prev_down = down
@@ -298,26 +361,31 @@ class Layouter:
     def run(self):
         anchors = sorted((n for n, i in self.inst.items() if len(i['pins']) > 2),
                          key=lambda n: (-sum(1 for v in self.inst[n]['pins'].values() if v.get('net')), n))
+        # Rail-to-rail parts belong to the anchor whose name they share.
+        self.decaps, self.decap_owner = {}, {}
+        for c in sorted((c for c in self.two if self.is_bank(c)), key=natural):
+            best, score = None, 0
+            for a in anchors:
+                x, y = a.split('_'), c.split('_')
+                k = 0
+                while k < min(len(x), len(y)) and x[k] == y[k]:
+                    k += 1
+                if k >= max(1, len(x) - 1) and k > score:
+                    best, score = a, k
+            if best:
+                self.decap_owner[c] = best
+                (p1, n1), (p2, n2) = self.two[c]
+                for n in (n1, n2):
+                    if not self.is_gnd(n):
+                        self.decaps.setdefault(best, {}).setdefault(n, []).append(c)
         cells = [self.anchor(a) for a in anchors]
         for name in sorted(self.two, key=natural):
             if name not in self.placed and not self.is_bank(name):
                 cells.append(self.orphan(name))
-        # Decoupling goes under the anchor whose name it shares.
-        stem = lambda n: n.split('_')
-        loose = []
-        by_cell = {}
+        loose, by_cell = [], {}
         for c in sorted((c for c in self.two if c not in self.placed), key=natural):
-            best, score = None, 0
-            for cell in cells:
-                if cell.name in self.two:
-                    continue
-                a, b = stem(cell.name), stem(c)
-                k = 0
-                while k < min(len(a), len(b)) and a[k] == b[k]:
-                    k += 1
-                if k >= max(1, len(a) - 1) and k > score:
-                    best, score = cell, k
-            (by_cell.setdefault(best.name, []).append(c) if best else loose.append(c))
+            owner = self.decap_owner.get(c)
+            (by_cell.setdefault(owner, []).append(c) if owner else loose.append(c))
         for cell in cells:
             if cell.name in by_cell:
                 cell.y1 = self.bank(cell, by_cell[cell.name], cell.y1) + 2
