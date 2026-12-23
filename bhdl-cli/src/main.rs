@@ -287,6 +287,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
 
+        /// Write the previous generator's document (V4, idiom-composed)
+        /// as the HTML output instead of the drawn sheets
+        #[arg(long)]
+        v4: bool,
+
         /// Also write the V4 idiom-composed SVG schematic to this path
         #[arg(long, value_name = "SVG")]
         svg_v4: Option<String>,
@@ -304,23 +309,23 @@ enum Commands {
         /// Render an AUTHORED layout (docs/spec/Schematic_Drawn_Layout.md):
         /// its wiring is re-extracted from the drawing and checked against
         /// the netlist. Defaults to `<board>.bhdl.sch.json` beside the
-        /// source when --drawn is given.
+        /// source.
         #[arg(long, value_name = "JSON")]
         layout: Option<PathBuf>,
 
-        /// Write the drawn sheets here: one SVG per sheet
+        /// Also write the drawn sheets here: one SVG per sheet
         /// (`<stem>_<n>.svg`) plus `<stem>.html` holding all of them.
         /// Exits non-zero when the drawing does not match the netlist.
         /// A board with no layout file is laid out automatically.
         #[arg(long, value_name = "SVG")]
         drawn: Option<PathBuf>,
 
-        /// With --drawn: lay the board out automatically even when it has
+        /// Lay the board out automatically even when it has
         /// a layout file.
         #[arg(long)]
         auto_layout: bool,
 
-        /// With --drawn: write the automatic layout here as a layout file,
+        /// Write the automatic layout here as a layout file,
         /// a starting point to edit by hand.
         #[arg(long, value_name = "JSON")]
         save_layout: Option<PathBuf>,
@@ -820,8 +825,8 @@ async fn main() -> Result<()> {
             run_safety(&source_file, &input_content, &cli.input, cli.no_elaborate, baseline, update_baseline, json, fmeda, report).await?;
         }
         
-        Some(Commands::Visualize { output, json, svg_v4, binder, brief, layout, drawn, auto_layout, save_layout }) => {
-            let drawn_opts = DrawnOpts { brief, layout, drawn, auto_layout, save_layout };
+        Some(Commands::Visualize { output, json, v4, svg_v4, binder, brief, layout, drawn, auto_layout, save_layout }) => {
+            let drawn_opts = DrawnOpts { brief, layout, drawn, auto_layout, save_layout, document: !json && !v4 };
             run_visualization(&source_file, &input_content, output, json, &cli.input, svg_v4.as_deref(), binder.as_deref(), cli.no_elaborate, &drawn_opts).await?;
         }
         
@@ -4892,6 +4897,8 @@ struct DrawnOpts {
     drawn: Option<PathBuf>,
     auto_layout: bool,
     save_layout: Option<PathBuf>,
+    /// The drawn sheets are the command's HTML output (the default).
+    document: bool,
 }
 
 /// Authored schematic: emit the brief, and/or resolve + verify + render a
@@ -4901,9 +4908,9 @@ fn run_drawn(
     analysis: &bhdl_analyzer::AnalysisResult,
     source_path: &Path,
     opts: &DrawnOpts,
-) -> Result<()> {
-    if opts.brief.is_none() && opts.layout.is_none() && opts.drawn.is_none() {
-        return Ok(());
+) -> Result<Option<(String, usize)>> {
+    if opts.brief.is_none() && opts.layout.is_none() && opts.drawn.is_none() && !opts.document {
+        return Ok(None);
     }
     let board = source_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let mut view = bhdl_schematic::drawn::net_view(netlist, &board);
@@ -4923,12 +4930,12 @@ fn run_drawn(
             "✓".green(), path.display(), view.instances.len(), view.nets.len()
         );
     }
-    let Some(out) = &opts.drawn else {
+    if opts.drawn.is_none() && !opts.document {
         if opts.layout.is_some() || opts.auto_layout || opts.save_layout.is_some() {
-            anyhow::bail!("--layout, --auto-layout and --save-layout need --drawn <SVG> to say where the sheets go");
+            anyhow::bail!("--layout, --auto-layout and --save-layout draw the sheets; they cannot be used with --json or --v4 unless --drawn <SVG> says where the sheets go");
         }
-        return Ok(());
-    };
+        return Ok(None);
+    }
     let layout_path = opts.layout.clone().unwrap_or_else(|| {
         let mut p = source_path.as_os_str().to_owned();
         p.push(".sch.json");
@@ -4959,12 +4966,18 @@ fn run_drawn(
     };
     let doc = bhdl_schematic::drawn::resolve(&layout, &view, &library);
     let sheets = bhdl_schematic::drawn::render(&doc);
-    let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| board.clone());
+    let stem = opts.drawn.as_ref()
+        .and_then(|out| out.file_stem().map(|s| s.to_string_lossy().to_string()))
+        .unwrap_or_else(|| board.clone());
     let mut outs = Vec::new();
     for (i, (name, svg)) in sheets.iter().enumerate() {
-        let path = out.with_file_name(format!("{stem}_{}.svg", i + 1));
-        fs::write(&path, svg)?;
-        println!("    {} sheet {}: {} — {}", "→".cyan(), i + 1, name, path.display());
+        if let Some(out) = &opts.drawn {
+            let path = out.with_file_name(format!("{stem}_{}.svg", i + 1));
+            fs::write(&path, svg)?;
+            println!("    {} sheet {}: {} — {}", "→".cyan(), i + 1, name, path.display());
+        } else {
+            println!("    {} sheet {}: {}", "→".cyan(), i + 1, name);
+        }
         outs.push(bhdl_schematic::v4::SheetOut {
             slug: format!("{}", i + 1),
             title: name.clone(),
@@ -4975,7 +4988,9 @@ fn run_drawn(
         });
     }
     let bound = bhdl_schematic::v4::bind_sheets(&board, &outs, &[], env!("CARGO_PKG_VERSION"));
-    fs::write(out.with_file_name(format!("{stem}.html")), bound)?;
+    if let Some(out) = &opts.drawn {
+        fs::write(out.with_file_name(format!("{stem}.html")), &bound)?;
+    }
     for w in &doc.report.warnings {
         println!("    {} {w}", "warning:".yellow());
     }
@@ -4985,9 +5000,20 @@ fn run_drawn(
     let mark = if doc.report.verified() { "✓".green() } else { "✗".red() };
     println!("  {mark} drawn schematic: {}", doc.report.summary());
     if !doc.report.verified() {
-        anyhow::bail!("drawn schematic does not match the netlist ({} errors)", doc.report.errors.len());
+        // Asked for by name, a drawing that is wrong is a failure. As the
+        // default document it must not be handed over as the schematic:
+        // the previous generator's document is written instead.
+        if opts.drawn.is_some() || opts.layout.is_some() || opts.auto_layout || opts.save_layout.is_some() {
+            anyhow::bail!("drawn schematic does not match the netlist ({} errors)", doc.report.errors.len());
+        }
+        let what = if automatic { "the automatic layout".to_string() } else { format!("layout {}", layout_path.display()) };
+        println!(
+            "  {} {what} does not match the netlist ({} errors): writing the V4 document instead",
+            "warning:".yellow().bold(), doc.report.errors.len()
+        );
+        return Ok(None);
     }
-    Ok(())
+    Ok(opts.document.then(|| (bound, sheets.len())))
 }
 
 async fn run_visualization(source_file: &SourceFile, input_content: &str, output: Option<PathBuf>, json_output: bool, source_path: &Path, svg_v4: Option<&str>, binder: Option<&str>, no_elaborate: bool, drawn_opts: &DrawnOpts) -> Result<()> {
@@ -5193,7 +5219,7 @@ async fn run_visualization(source_file: &SourceFile, input_content: &str, output
         (bound, n_sheets)
     };
 
-    run_drawn(&netlist, &analysis, source_path, drawn_opts)?;
+    let drawn_doc = run_drawn(&netlist, &analysis, source_path, drawn_opts)?;
 
     // Auto-create input filter caps for rails with |> input_filtering in stage chain
     if let Some(ref flow_tracker) = analysis.flow_tracker {
@@ -5322,13 +5348,21 @@ async fn run_visualization(source_file: &SourceFile, input_content: &str, output
 
     // Output file generation:
     // --json       → machine-readable SchematicData JSON
-    // (default)    → the V4 bound document (multipage HTML; print → PDF)
+    // (default)    → the drawn sheets, checked against the netlist
+    // --v4         → the V4 bound document (also the fallback when the
+    //                drawing does not match the netlist)
     if json_output {
         let json = serde_json::to_string_pretty(&schematic_data)?;
         let output_path = output.unwrap_or_else(|| PathBuf::from("circuit.json"));
         fs::write(&output_path, &json)?;
         println!("{}", "✓ Schematic JSON generated".green().bold());
         println!("  Output: {}", output_path.display());
+    } else if let Some((bound, n_sheets)) = drawn_doc {
+        let output_path = output.unwrap_or_else(|| PathBuf::from("circuit.html"));
+        fs::write(&output_path, &bound)?;
+        println!("{}", "✓ Schematic document generated (drawn sheets, verified against the netlist)".green().bold());
+        println!("  Output: {} ({} sheet{})", output_path.display(), n_sheets, if n_sheets == 1 { "" } else { "s" });
+        println!("  Open in a browser (⌘P prints to PDF); --v4 writes the previous generator's document");
     } else {
         let (bound, n_sheets) = v4_sheets;
         let output_path = output.unwrap_or_else(|| PathBuf::from("circuit.html"));
