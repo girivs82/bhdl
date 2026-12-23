@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "net_names": {
+    "auto_mcu_PA13": "SWDIO",
+    "auto_mcu_PA14": "SWCLK",
+    "auto_mcu_PD8": "USART3_TX",
+    "auto_mcu_PD9": "USART3_RX",
+    "mcu_NRST": "NRST"
+  },
+  "templates": {
+    "decap_tap": {"parts": [{"inst": "$c", "at": [0, 6], "rot": 90}], "wires": [[[0, 0], "$c.1"]], "flags": [{"at": "$c.2", "len": 1}]},
+    "led_col": {"parts": [{"inst": "$d", "at": [0, -6], "rot": 90}, {"inst": "$r", "at": [0, -16], "rot": 90}, {"inst": "$pu", "at": [9, -8], "rot": 270}], "wires": [[[0, 0], "$d.K"], ["$d.A", "$r.2"], [[0, -1], [9, -1], "$pu.1"]], "flags": [{"at": "$r.1", "len": 1}, {"at": "$pu.2", "len": 1}]}
+  },
+  "sheets": [
+    {
+      "name": "Supply and system",
+      "size": [190, 100],
+      "boxes": [
+        {"title": "SUPPLY · DECOUPLING", "rect": [8, 14, 182, 54]},
+        {"title": "RESET · BOOT · CLOCK", "rect": [8, 58, 182, 90]}
+      ],
+      "parts": [
+        {"inst": "mcu", "at": [140, 24], "unit": "PWR", "w": 18, "label": "above"},
+        {"inst": "mcu", "at": [140, 64], "unit": "SYS", "label": "above"},
+        {"inst": "mcu_R_nrst", "at": [120, 62], "rot": 90},
+        {"inst": "mcu_C_nrst", "at": [108, 72], "rot": 90}
+      ],
+      "uses": [
+        {"template": "decap_tap", "at": [24, 26], "args": {"c": "mcu_C_bulk"}},
+        {"template": "decap_tap", "at": [33, 26], "args": {"c": "mcu_C_vdd1"}},
+        {"template": "decap_tap", "at": [42, 26], "args": {"c": "mcu_C_vdd2"}},
+        {"template": "decap_tap", "at": [51, 26], "args": {"c": "mcu_C_vdd3"}},
+        {"template": "decap_tap", "at": [60, 26], "args": {"c": "mcu_C_vdd4"}},
+        {"template": "decap_tap", "at": [69, 26], "args": {"c": "mcu_C_vdd5"}},
+        {"template": "decap_tap", "at": [78, 26], "args": {"c": "mcu_C_vbat"}},
+        {"template": "decap_tap", "at": [87, 26], "args": {"c": "mcu_C_vdda1"}},
+        {"template": "decap_tap", "at": [96, 26], "args": {"c": "mcu_C_vdda2"}},
+        {"template": "decap_tap", "at": [105, 26], "args": {"c": "mcu_C_vref1"}},
+        {"template": "decap_tap", "at": [114, 26], "args": {"c": "mcu_C_vref2"}}
+      ],
+      "wires": [
+        [[16, 26], [24, 26], [33, 26], [42, 26], [51, 26], [60, 26], [69, 26], [78, 26], [87, 26], [96, 26], [105, 26], [114, 26], [132, 26], "mcu.VDD_1"],
+        [[132, 26], "^mcu.VDDA"],
+        [[132, 26], "^mcu.VREF_P"],
+        [[132, 26], "^mcu.VBAT"],
+        ["mcu.NRST", [120, 66], [108, 66], [98, 66]],
+        ["mcu_R_nrst.2", [120, 66]],
+        [[108, 66], "mcu_C_nrst.1"]
+      ],
+      "flags": [
+        {"at": [16, 26], "net": "VDD", "len": 3},
+        {"at": "mcu.VSS_1", "len": 2},
+        {"at": "mcu.VSSA", "len": 2},
+        {"at": "mcu.VREF_N", "len": 2},
+        {"at": "mcu_R_nrst.1", "len": 1},
+        {"at": "mcu_C_nrst.2", "len": 1},
+        {"at": [98, 66], "net": "mcu_NRST", "dir": "left", "len": 3, "style": "label"}
+      ]
+    },
+    {
+      "name": "GPIO ports",
+      "size": [214, 124],
+      "boxes": [
+        {"title": "PORT A · WAKE BUTTON · SWD", "rect": [8, 12, 80, 58]},
+        {"title": "PORT C · RTC LED", "rect": [8, 62, 80, 112]},
+        {"title": "PORT D · USART3 HEADER", "rect": [84, 12, 206, 58]},
+        {"title": "PORT E · STATUS BAR", "rect": [84, 62, 206, 112]}
+      ],
+      "parts": [
+        {"inst": "mcu", "at": [18, 20], "unit": "PA", "label": "above"},
+        {"inst": "r_wkup", "at": [40, 18], "rot": 90},
+        {"inst": "J_BTN", "at": [62, 20], "symbol": "box", "w": 6, "pins": {"left": ["1", "2", "3"]}, "label": "above"},
+        {"inst": "J_SWD", "at": [64, 44], "symbol": "box", "w": 6, "pins": {"left": ["1", "2", "3", "4"]}, "label": "above"},
+        {"inst": "pullcfg_mcu_pa13", "at": [38, 44], "rot": 270},
+        {"inst": "pullcfg_mcu_pa14", "at": [48, 54], "rot": 90},
+        {"inst": "mcu", "at": [18, 98], "unit": "PC", "unused": "hide", "label": "above"},
+        {"inst": "d_rtc", "at": [50, 100], "rot": 180},
+        {"inst": "r_rtc", "at": [62, 100], "rot": 180},
+        {"inst": "pullcfg_mcu_pc13", "at": [38, 94], "rot": 270},
+        {"inst": "mcu", "at": [92, 36], "unit": "PD", "unused": "hide", "label": "above"},
+        {"inst": "J_COM", "at": [150, 34], "symbol": "box", "w": 6, "pins": {"left": ["1", "2", "3", "4"]}, "label": "above"},
+        {"inst": "pullcfg_mcu_pd8", "at": [112, 34], "rot": 270},
+        {"inst": "pullcfg_mcu_pd9", "at": [124, 44], "rot": 90},
+        {"inst": "mcu", "at": [92, 88], "unit": "PE", "unused": "hide", "label": "above"}
+      ],
+      "uses": [
+        {"template": "led_col", "at": [114, 88], "args": {"d": "d_e8", "r": "r_e8", "pu": "pullcfg_mcu_pe8"}},
+        {"template": "led_col", "at": [134, 88], "args": {"d": "d_e9", "r": "r_e9", "pu": "pullcfg_mcu_pe9"}},
+        {"template": "led_col", "at": [154, 88], "args": {"d": "d_e10", "r": "r_e10", "pu": "pullcfg_mcu_pe10"}},
+        {"template": "led_col", "at": [174, 88], "args": {"d": "d_e11", "r": "r_e11", "pu": "pullcfg_mcu_pe11"}}
+      ],
+      "wires": [
+        ["mcu.PA0", [40, 22], "J_BTN.1"],
+        ["r_wkup.2", [40, 22]],
+        ["J_BTN.2", [56, 24], [56, 28]],
+        ["J_BTN.3", [56, 26]],
+        ["mcu.PA13", [38, 48], "J_SWD.2"],
+        ["mcu.PA14", [48, 50], "J_SWD.3"],
+        ["pullcfg_mcu_pa13.1", [38, 48]],
+        ["pullcfg_mcu_pa14.1", [48, 50]],
+        ["J_SWD.1", [58, 46]],
+        ["J_SWD.4", [58, 52]],
+        ["mcu.PC13", [38, 100], "d_rtc.K"],
+        ["d_rtc.A", "r_rtc.2"],
+        ["r_rtc.1", [70, 100]],
+        ["pullcfg_mcu_pc13.1", [38, 100]],
+        ["mcu.PD8", [112, 38], "J_COM.2"],
+        ["mcu.PD9", [124, 40], "J_COM.3"],
+        ["pullcfg_mcu_pd8.1", [112, 38]],
+        ["pullcfg_mcu_pd9.1", [124, 40]],
+        ["J_COM.1", [142, 36]],
+        ["J_COM.4", [142, 42]],
+        ["mcu.PE8", [114, 90], [114, 87]],
+        ["mcu.PE9", [134, 92], [134, 87]],
+        ["mcu.PE10", [154, 94], [154, 87]],
+        ["mcu.PE11", [174, 96], [174, 87]]
+      ],
+      "flags": [
+        {"at": "r_wkup.1", "len": 1},
+        {"at": [50, 22], "net": "WKUP", "dir": "up", "style": "label"},
+        {"at": [56, 28], "len": 1, "net": "GND"},
+        {"at": "pullcfg_mcu_pa13.2", "len": 1},
+        {"at": "pullcfg_mcu_pa14.2", "dir": "down", "len": 1, "style": "label"},
+        {"at": [54, 48], "net": "auto_mcu_PA13", "dir": "up", "style": "label"},
+        {"at": [56, 50], "net": "auto_mcu_PA14", "dir": "down", "style": "label"},
+        {"at": [58, 46], "net": "VDD", "len": 3},
+        {"at": [58, 52], "len": 2, "net": "GND"},
+        {"at": [70, 100], "net": "VDD", "len": 2},
+        {"at": "pullcfg_mcu_pc13.2", "len": 1},
+        {"at": "pullcfg_mcu_pd8.2", "len": 1},
+        {"at": "pullcfg_mcu_pd9.2", "dir": "down", "len": 1, "style": "label"},
+        {"at": [132, 38], "net": "auto_mcu_PD8", "dir": "up", "style": "label"},
+        {"at": [134, 40], "net": "auto_mcu_PD9", "dir": "down", "style": "label"},
+        {"at": [142, 36], "net": "VDD", "len": 3},
+        {"at": [142, 42], "len": 2, "net": "GND"}
+      ]
+    }
+  ]
+}

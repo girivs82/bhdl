@@ -58,7 +58,7 @@ pub struct RText {
 impl RText {
     /// x0, y0, x1, y1 in px.
     pub fn bbox(&self) -> [f64; 4] {
-        let w = self.text.chars().count() as f64 * self.size * glyph_em(self.class);
+        let w = text_width(&self.text, self.size, self.class);
         let x0 = match self.anchor {
             Anchor::Start => self.x,
             Anchor::Middle => self.x - w / 2.0,
@@ -92,6 +92,8 @@ pub struct RSheet {
     pub parts: Vec<RPart>,
     pub segs: Vec<(P, P)>,
     pub junctions: Vec<P>,
+    /// Ends of drawn pins that the netlist leaves unconnected (marked ×).
+    pub no_connects: Vec<P>,
     pub flags: Vec<RFlag>,
     pub texts: Vec<RText>,
 }
@@ -142,6 +144,25 @@ fn glyph_em(class: &str) -> f64 {
         "ref" | "net" | "pwr" | "box" => 0.7,
         _ => 0.58,
     }
+}
+
+/// Estimated width of a run of text in px. Advances follow the sans face
+/// the SVG asks for: capitals and digits are wider than lower case, and a
+/// label that is all capitals ("CSD87350Q5D") runs well past the average.
+fn text_width(text: &str, size: f64, class: &str) -> f64 {
+    let bold = if glyph_em(class) > 0.6 { 1.1 } else { 1.0 };
+    let em: f64 = text
+        .chars()
+        .map(|c| match c {
+            'i' | 'j' | 'l' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.3,
+            ' ' | 'f' | 't' | 'r' | 'I' | '(' | ')' | '[' | ']' | '-' | '/' => 0.38,
+            'm' | 'w' | 'M' | 'W' | '%' | '@' => 0.9,
+            c if c.is_ascii_uppercase() || c.is_ascii_digit() => 0.67,
+            c if c.is_ascii() => 0.6,
+            _ => 0.72,
+        })
+        .sum();
+    em * size * bold
 }
 
 struct Uf(Vec<usize>);
@@ -319,6 +340,7 @@ fn block_as_part(block: &super::layout::BlockPlace, layout: &DrawnLayout, view: 
         w: block.w,
         map: BTreeMap::new(),
         unit: None,
+        unused: None,
         label: None,
     }
 }
@@ -411,6 +433,9 @@ fn resolve_with(layout: &DrawnLayout, view: &NetView, real: &NetView, lib: &Symb
                             "{}: pins {:?} are drawn as one pin but sit on different nets",
                             place.inst, pin.names
                         ));
+                    }
+                    if nets.len() == 1 && nets.contains(&None) {
+                        sheet.no_connects.push((pin.at[0], pin.at[1]));
                     }
                     for n in &pin.names {
                         if pin_at.insert((place.inst.clone(), n.clone()), (si, (pin.at[0], pin.at[1]))).is_some() {
@@ -779,6 +804,23 @@ fn resolve_with(layout: &DrawnLayout, view: &NetView, real: &NetView, lib: &Symb
                 }
             }
         }
+        // The title block sits in the bottom right corner (see svg.rs);
+        // nothing drawn may lie under it.
+        let title = [lim[2] - 8.0 - 330.0, lim[3] - 8.0 - 54.0, lim[2] - 8.0, lim[3] - 8.0];
+        for (name, r) in &sheet.boxes {
+            let b = [r[0] as f64 * G, r[1] as f64 * G, r[2] as f64 * G, r[3] as f64 * G];
+            if rects_overlap(title, b) {
+                warn(format!("the title block covers part of the group \"{name}\"; grow the sheet or move the group"));
+            }
+        }
+        for (i, b) in bodies.iter().enumerate() {
+            if rects_overlap(title, *b) {
+                warn(format!("the title block covers {}", sheet.parts[i].inst));
+            }
+        }
+        if let Some(s) = sheet.segs.iter().find(|s| seg_hits_rect(s, title)) {
+            warn(format!("the title block covers a wire near ({}, {})", s.0 .0, s.0 .1));
+        }
         for (i, t) in sheet.texts.iter().enumerate() {
             let tb = shrink(t.bbox(), 0.8);
             for u in &sheet.texts[i + 1..] {
@@ -810,7 +852,11 @@ fn part_texts(
 ) {
     let b = [sym.body[0] * G, sym.body[1] * G, sym.body[2] * G, sym.body[3] * G];
     let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-    let refdes = format!("{}{}", inst.refdes, place.unit.as_deref().unwrap_or(""));
+    // "U6A" for a lettered unit, "U1-PWR" for a named one.
+    let refdes = match place.unit.as_deref() {
+        Some(u) if u.chars().count() > 1 => format!("{}-{u}", inst.refdes),
+        u => format!("{}{}", inst.refdes, u.unwrap_or("")),
+    };
     let value = if sym.is_box || sym.terminals >= 3 {
         // An IC is named by its part; a value ("5V") only qualifies it.
         let part = inst.hints.get("part_no").cloned().unwrap_or_else(|| inst.entity.clone());
@@ -855,7 +901,7 @@ fn part_texts(
         let below = mode == Some("below");
         let y = if below { b[3] + 14.0 } else { b[1] - 6.0 };
         put(b[0], y, &refdes, Anchor::Start, "ref");
-        put(b[0] + refdes.chars().count() as f64 * 10.5 * glyph_em("ref") + 7.0, y, &value, Anchor::Start, "val");
+        put(b[0] + refdes.chars().count() as f64 * 10.5 * glyph_em("ref") * 1.12 + 7.0, y, &value, Anchor::Start, "val");
         return;
     }
     if !sym.labels.is_empty() {

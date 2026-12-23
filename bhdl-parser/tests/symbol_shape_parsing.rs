@@ -86,3 +86,17 @@ shape bad {
         errors(unknown)
     );
 }
+
+#[test]
+fn symbol_sides_take_renamed_and_merged_pins() {
+    let src = r#"
+symbol Big {
+    part "PWR" {
+        left   { VDD = [VDD_1, VDD_2, 3], VDDA, D13 = PB5 }
+        bottom { VSS = [VSS_1, VSS_2] }
+    }
+}
+"#;
+    assert_eq!(errors(src), Vec::<String>::new());
+    assert!(!errors("symbol Big { left { VDD = [VDD_1, VDD_2 } }").is_empty());
+}

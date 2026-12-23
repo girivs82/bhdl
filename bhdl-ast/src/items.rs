@@ -1408,6 +1408,50 @@ impl SymbolSide {
             .map(|t| t.text().to_string())
     }
 
+    /// The side's entries in source order: `(label, pins, group)`. A bare
+    /// pin has no label; `X = P` and `X = [P, Q]` carry the drawn name `X`;
+    /// a group carries its label and `group` is true.
+    pub fn entries(&self) -> Vec<(Option<String>, Vec<String>, bool)> {
+        let mut out: Vec<(Option<String>, Vec<String>, bool)> = Vec::new();
+        // 0: between entries, 1: after '=', 2: inside '[...]'
+        let mut state = 0;
+        for element in self.0.children_with_tokens() {
+            match element {
+                rowan::NodeOrToken::Node(n) => {
+                    if let Some(g) = SymbolGroup::cast(n) {
+                        out.push((g.label(), g.pins(), true));
+                    }
+                }
+                rowan::NodeOrToken::Token(t) => match t.kind() {
+                    SyntaxKind::IDENT | SyntaxKind::NUMBER => {
+                        let name = t.text().to_string();
+                        match state {
+                            0 => out.push((None, vec![name], false)),
+                            _ => {
+                                if let Some(last) = out.last_mut() {
+                                    last.1.push(name);
+                                }
+                                if state == 1 {
+                                    state = 0;
+                                }
+                            }
+                        }
+                    }
+                    SyntaxKind::EQ => {
+                        if let Some(last) = out.last_mut() {
+                            last.0 = last.1.pop();
+                        }
+                        state = 1;
+                    }
+                    SyntaxKind::L_BRACKET => state = 2,
+                    SyntaxKind::R_BRACKET => state = 0,
+                    _ => {}
+                },
+            }
+        }
+        out
+    }
+
     /// Get bare pin names (not inside groups)
     pub fn pins(&self) -> Vec<String> {
         let mut pins = Vec::new();

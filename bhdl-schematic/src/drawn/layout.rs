@@ -142,6 +142,10 @@ pub struct PartPlace {
     /// `P` for the power unit). Shown after the refdes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// `"hide"` leaves out the pins of a library box that the netlist does
+    /// not connect; by default they are drawn and marked ×.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused: Option<String>,
     /// Where the refdes/value text goes: `right` | `left` (vertical parts),
     /// `above` | `below` | `top` (horizontal parts), `above` | `below` |
     /// `inside` (boxes), `none`.

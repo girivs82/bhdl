@@ -737,6 +737,20 @@ symbol LMV358 {
 }
 ```
 
+A high-pin-count part is split the same way, with named units and pin
+sides instead of bodies. A side entry may rename a pin (`D13 = PB5`) or
+draw several pins as one (`VDD = [VDD_1, VDD_2]`; they must share a net).
+
+```bhdl
+symbol STM32F103Vx {
+    part "PWR" {
+        left   { VDD = [VDD_1, VDD_2, VDD_3, VDD_4, VDD_5], VDDA, VREF_P, VBAT }
+        bottom { VSS = [VSS_1, VSS_2, VSS_3, VSS_4, VSS_5], VSSA, VREF_N }
+    }
+    part "PA" { right { PA0, PA1, PA2 /* ... */ } }
+}
+```
+
 Shapes and bodies are read by the authored-schematic renderer
 (`docs/spec/Schematic_Drawn_Layout.md`). The V4 renderer reads only the
 edge groups.

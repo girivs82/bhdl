@@ -44,6 +44,9 @@ impl std::fmt::Display for PinSide {
 pub enum SideEntry {
     Pin { name: String },
     Group { label: String, pins: Vec<String> },
+    /// Several pins drawn as one (`VDD = [VDD_1, VDD_2]`), or one pin
+    /// drawn under another name (`D13 = PB5`).
+    Merged { label: String, pins: Vec<String> },
 }
 
 /// One side of the symbol with its entries.
@@ -168,7 +171,7 @@ impl SymbolDefinition {
                     SideEntry::Pin { name } => {
                         map.insert(name.clone(), side.side);
                     }
-                    SideEntry::Group { pins, .. } => {
+                    SideEntry::Group { pins, .. } | SideEntry::Merged { pins, .. } => {
                         for pin in pins {
                             map.insert(pin.clone(), side.side);
                         }
