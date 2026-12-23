@@ -1232,6 +1232,56 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     // pull the children away from their pins. Their rotation is held
     // too. Skipped when sibling blocks are already rigid (the two
     // would fight) and for groups with any fixed or pinned member.
+    // A certified channel column is one block of furniture: its parts
+    // are frozen and its copper is laid back down at routing time. To
+    // everything still free it is occupied ground, gaps included, the
+    // way a person keeps the master section out of the channel
+    // strips. Declare each column's footprint (member bodies plus its
+    // copper) as a parts-only keep-out, so the density solve, the
+    // legalizer and every legality check steer free parts around it
+    // from the start. Routing is not restricted.
+    for ch in &stamped_channels {
+        for (k, grp) in ch.groups.iter().enumerate() {
+            if !ch.frozen[k] {
+                continue;
+            }
+            let mut bb = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let mut grow = |x0: f64, y0: f64, x1: f64, y1: f64| {
+                bb = (bb.0.min(x0), bb.1.min(y0), bb.2.max(x1), bb.3.max(y1));
+            };
+            for &ci in grp {
+                let (cx, cy, hw, hh) = board.components[ci].envelope();
+                grow(cx - hw, cy - hh, cx + hw, cy + hh);
+            }
+            let (ex, ey) = ch.expect[k];
+            for (_, r) in &ch.routes {
+                for sg in &r.segments {
+                    let h = sg.width_mm / 2.0;
+                    grow(
+                        sg.start.0.min(sg.end.0) + ex - h,
+                        sg.start.1.min(sg.end.1) + ey - h,
+                        sg.start.0.max(sg.end.0) + ex + h,
+                        sg.start.1.max(sg.end.1) + ey + h,
+                    );
+                }
+            }
+            if bb.2 > bb.0 && bb.3 > bb.1 {
+                debug!(
+                    "channel column keep-out: ({:.1},{:.1})-({:.1},{:.1})",
+                    bb.0, bb.1, bb.2, bb.3
+                );
+                board.config.keepout_zones.push(crate::types::KeepoutZone {
+                    shape: crate::types::ZoneShape::Rectangle {
+                        x: bb.0,
+                        y: bb.1,
+                        w: bb.2 - bb.0,
+                        h: bb.3 - bb.1,
+                    },
+                    applies_to: crate::types::KeepoutTarget::ComponentsOnly,
+                });
+            }
+        }
+    }
     let mut rigid_groups = rigid_groups;
     let mut theta_held = vec![false; board.components.len()];
     if rigid_groups.is_empty() && std::env::var("BHDL_PNR_SATELLITES").is_ok() {

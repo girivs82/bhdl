@@ -504,18 +504,40 @@ pub fn export_kicad_pcb_with_fills(
                 && net.plane_region.is_some()
                 && !polys.is_empty()
             {
-                let boxes: Vec<(f64, f64, f64, f64)> = polys
-                    .iter()
-                    .filter(|pts| pts.len() >= 3)
-                    .map(|pts| {
-                        pts.iter().fold(
-                            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-                            |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)),
-                        )
-                    })
-                    .map(|b| (b.0.max(zx0), b.1.max(zy0), b.2.min(zx1), b.3.min(zy1)))
-                    .filter(|r| r.2 > r.0 && r.3 > r.1)
-                    .collect();
+                // Per fill component and per region rect: the box of
+                // that component's outline points inside that rect. A
+                // long thin fill that snakes through several rects
+                // gets several small boxes, not one box over all of
+                // them.
+                let cells: Vec<(f64, f64, f64, f64)> = if net.plane_region_rects.is_empty() {
+                    vec![(zx0, zy0, zx1, zy1)]
+                } else {
+                    net.plane_region_rects.clone()
+                };
+                let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+                for pts in polys.iter().filter(|pts| pts.len() >= 3) {
+                    for &(cx0, cy0, cx1, cy1) in &cells {
+                        let e = 1e-6;
+                        let b = pts
+                            .iter()
+                            .filter(|p| {
+                                p.0 >= cx0 - e && p.0 <= cx1 + e && p.1 >= cy0 - e && p.1 <= cy1 + e
+                            })
+                            .fold(
+                                (
+                                    f64::INFINITY,
+                                    f64::INFINITY,
+                                    f64::NEG_INFINITY,
+                                    f64::NEG_INFINITY,
+                                ),
+                                |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)),
+                            );
+                        let b = (b.0.max(zx0), b.1.max(zy0), b.2.min(zx1), b.3.min(zy1));
+                        if b.2 > b.0 && b.3 > b.1 {
+                            boxes.push(b);
+                        }
+                    }
+                }
                 let u = rect_union_outlines(&boxes);
                 if u.is_empty() { zone_outlines } else { u }
             } else {
@@ -2627,6 +2649,13 @@ fn kicad_starved_pads(
                 }
             }
             if spokes == 0 {
+                log::debug!(
+                    "starved check: pad ({gx:.3},{gy:.3}) layer {layer}: no fill contact (hw {hw:.3} hh {hh:.3} theta {:.3} shape {:?}, {} poly(s) / {} pt(s))",
+                    comp.theta,
+                    pad.shape,
+                    polys.len(),
+                    polys.iter().map(|p| p.len()).sum::<usize>()
+                );
                 continue; // no fill contact — not this test's problem
             }
             if spokes >= 2 {
@@ -2648,6 +2677,9 @@ fn kicad_starved_pads(
                     }
                 }
             }
+            log::debug!(
+                "starved check: pad ({gx:.3},{gy:.3}) layer {layer}: {spokes} fill spoke(s), {track_spokes} track spoke(s)"
+            );
             if spokes + track_spokes < 2 {
                 out.push((gx, gy));
             }
