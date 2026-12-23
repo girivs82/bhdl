@@ -3521,6 +3521,9 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             // was called "anchored" and shipped as track_dangling).
             let last_cu = board.layer_stack.layers.len().saturating_sub(1);
             let mut pads_l: Vec<(f64, f64, f64, f64, Option<usize>)> = Vec::new();
+            // Corner radius per `pads_l` entry (round and oval pads do
+            // not reach the corners of their bounding box).
+            let mut pads_l_r: Vec<f64> = Vec::new();
             for comp in &board.components {
                 let cos_t = comp.theta.cos();
                 let sin_t = comp.theta.sin();
@@ -3540,6 +3543,18 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                         Some(p) => (p.width_mm, p.height_mm, p.drill_mm.is_some()),
                         None => (0.5, 0.5, false),
                     };
+                    pads_l_r.push(match &pin.pad {
+                        Some(p) => {
+                            let m = p.width_mm.min(p.height_mm);
+                            match p.shape {
+                                crate::types::PadShapeKind::RoundRect => 0.25 * m,
+                                crate::types::PadShapeKind::Oval
+                                | crate::types::PadShapeKind::Circle => m / 2.0,
+                                crate::types::PadShapeKind::Rect => 0.0,
+                            }
+                        }
+                        None => 0.0,
+                    });
                     let (pw, ph) = if quarter == 1 { (ph, pw) } else { (pw, ph) };
                     pads_l.push((
                         gx,
@@ -4339,10 +4354,15 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                     }) || r.vias.iter().any(|v| (v.x - e.0).hypot(v.y - e.1) <= via_r)
                         // Layer-aware: an SMD pad only anchors a track
                         // ON its surface layer (THT = any layer).
-                        || pads_l.iter().any(|&(cx, cy, hx, hy, pl_)| {
+                        // On the pad's real outline: a track end in
+                        // the corner of a round pad's bounding box is
+                        // off the copper and dangles in KiCad.
+                        || pads_l.iter().zip(&pads_l_r).any(|(&(cx, cy, hx, hy, pl_), &rc)| {
+                            let rc = rc.min(hx).min(hy);
+                            let dx = ((e.0 - cx).abs() - (hx - rc)).max(0.0);
+                            let dy = ((e.1 - cy).abs() - (hy - rc)).max(0.0);
                             pl_.map_or(true, |l| l == layer)
-                                && (e.0 - cx).abs() <= hx
-                                && (e.1 - cy).abs() <= hy
+                                && if rc <= 0.0 { dx <= 0.0 && dy <= 0.0 } else { dx.hypot(dy) <= rc }
                         })
                 };
                 let mut cut: Option<(usize, bool)> = None; // (span, from_back)
@@ -5195,6 +5215,175 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     }
 
 
+
+    // 5.9965. LAST FREE-END SWEEP. The trims above look at the ends
+    // of a route's recorded paths. A stub can also sit in the MIDDLE
+    // of a path: a route that stopped in the corner of a round pad's
+    // bounding box was taken as arrived, a later pass added the real
+    // run to the pad centre from one segment back, and the old last
+    // segment stayed as a 0.5 mm spur (mixer seed 1, KiCad
+    // track_dangling). So, once every copper-moving pass is done,
+    // drop any segment with an end that touches nothing, by KiCad's
+    // own rule: an end is held by another same-layer track of the
+    // net, by a via, or by the net's own pad copper (real outline,
+    // drilled pads on every layer). Such a segment connects nothing,
+    // so removing it cannot open a connection. Pour and plane nets
+    // are left to their own sweeps: their tracks may end in fill.
+    {
+        let via_r = board.layer_stack.via.pad_mm / 2.0;
+        let last_cu = board.layer_stack.layers.len().saturating_sub(1);
+        let mut dropped = 0usize;
+        for i in 0..board.nets.len() {
+            if board.nets[i].plane_layer.is_some() || final_routes[i].segments.is_empty() {
+                continue;
+            }
+            // (cx, cy, hx, hy, corner radius, surface layer or None = drilled)
+            let mut pads: Vec<(f64, f64, f64, f64, f64, Option<usize>)> = Vec::new();
+            for comp in &board.components {
+                let (cos_t, sin_t) = (comp.theta.cos(), comp.theta.sin());
+                let quarter = ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64)
+                    .rem_euclid(2);
+                let surf = match comp.side {
+                    BoardSide::Top => 0usize,
+                    BoardSide::Bottom => last_cu,
+                };
+                for pin in &comp.pins {
+                    if pin.net != Some(board.nets[i].id) || pin.unplaced {
+                        continue;
+                    }
+                    let gx = comp.x + pin.dx * cos_t - pin.dy * sin_t;
+                    let gy = comp.y + pin.dx * sin_t + pin.dy * cos_t;
+                    let (pw, ph, tht, rc) = match &pin.pad {
+                        Some(p) => {
+                            let m = p.width_mm.min(p.height_mm);
+                            let rc = match p.shape {
+                                crate::types::PadShapeKind::RoundRect => 0.25 * m,
+                                crate::types::PadShapeKind::Oval
+                                | crate::types::PadShapeKind::Circle => m / 2.0,
+                                crate::types::PadShapeKind::Rect => 0.0,
+                            };
+                            (p.width_mm, p.height_mm, p.drill_mm.is_some(), rc)
+                        }
+                        None => (0.5, 0.5, false, 0.0),
+                    };
+                    let (pw, ph) = if quarter == 1 { (ph, pw) } else { (pw, ph) };
+                    pads.push((gx, gy, pw / 2.0, ph / 2.0, rc, if tht { None } else { Some(surf) }));
+                }
+            }
+            let mut here = 0usize;
+            loop {
+                let r = &final_routes[i];
+                let held = |e: (f64, f64), layer: usize, skip: usize| -> bool {
+                    r.segments.iter().enumerate().any(|(sk, sg)| {
+                        sk != skip
+                            && sg.layer == layer
+                            && geom::point_segment_dist(e, sg.start, sg.end) <= 0.01
+                    }) || r.vias.iter().any(|v| (v.x - e.0).hypot(v.y - e.1) <= via_r)
+                        || pads.iter().any(|&(cx, cy, hx, hy, rc, pl)| {
+                            let rc = rc.min(hx).min(hy);
+                            let dx = ((e.0 - cx).abs() - (hx - rc)).max(0.0);
+                            let dy = ((e.1 - cy).abs() - (hy - rc)).max(0.0);
+                            pl.map_or(true, |l| l == layer)
+                                && if rc <= 0.0 { dx <= 0.0 && dy <= 0.0 } else { dx.hypot(dy) <= rc }
+                        })
+                };
+                // First segment with a free end, and which end it is.
+                let free = r.segments.iter().enumerate().find_map(|(si, sg)| {
+                    if !held(sg.end, sg.layer, si) {
+                        Some((si, true))
+                    } else if !held(sg.start, sg.layer, si) {
+                        Some((si, false))
+                    } else {
+                        None
+                    }
+                });
+                let Some((si, end_free)) = free else { break };
+                // Walk back from the free end to the last point where
+                // anything of the net still attaches to this segment
+                // (another track's end, a via, own pad copper): the
+                // part up to there may be carrying a T-junction and
+                // stays; only the tail beyond it goes.
+                let sg = r.segments[si].clone();
+                let (a, b) = if end_free { (sg.start, sg.end) } else { (sg.end, sg.start) };
+                let len = (b.0 - a.0).hypot(b.1 - a.1);
+                let mut keep_t = 0.0f64; // fraction of a->b that stays
+                if len > 1e-9 {
+                    let param = |q: (f64, f64)| -> Option<f64> {
+                        let t = ((q.0 - a.0) * (b.0 - a.0) + (q.1 - a.1) * (b.1 - a.1)) / (len * len);
+                        let (px, py) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                        (t > 1e-6 && t < 1.0 + 1e-9 && (px - q.0).hypot(py - q.1) <= 0.01)
+                            .then_some(t.min(1.0))
+                    };
+                    for (sk, o) in r.segments.iter().enumerate() {
+                        if sk == si || o.layer != sg.layer {
+                            continue;
+                        }
+                        for q in [o.start, o.end] {
+                            if let Some(t) = param(q) {
+                                keep_t = keep_t.max(t);
+                            }
+                        }
+                    }
+                    for v in &r.vias {
+                        if let Some(t) = param((v.x, v.y)) {
+                            keep_t = keep_t.max(t);
+                        }
+                    }
+                    let steps = (len / 0.05).ceil() as usize;
+                    for k in (1..=steps).rev() {
+                        let t = k as f64 / steps as f64;
+                        if t <= keep_t {
+                            break;
+                        }
+                        let q = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                        let in_pad = pads.iter().any(|&(cx, cy, hx, hy, rc, pl)| {
+                            let rc = rc.min(hx).min(hy);
+                            let dx = ((q.0 - cx).abs() - (hx - rc)).max(0.0);
+                            let dy = ((q.1 - cy).abs() - (hy - rc)).max(0.0);
+                            pl.map_or(true, |l| l == sg.layer)
+                                && if rc <= 0.0 { dx <= 0.0 && dy <= 0.0 } else { dx.hypot(dy) <= rc }
+                        });
+                        if in_pad {
+                            keep_t = t;
+                            break;
+                        }
+                    }
+                }
+                debug!(
+                    "free-end sweep: '{}' ({:.3},{:.3})-({:.3},{:.3}) layer {}: free end, keeps {:.0}%",
+                    board.nets[i].name, a.0, a.1, b.0, b.1, sg.layer, keep_t * 100.0
+                );
+                if keep_t >= 1.0 - 1e-9 {
+                    // Held along its length after all (an attachment
+                    // at the very end that `held` judged more
+                    // strictly). Leave it and stop, or this loops.
+                    break;
+                }
+                if keep_t * len < 0.01 {
+                    final_routes[i].segments.remove(si);
+                } else {
+                    let nb = (a.0 + (b.0 - a.0) * keep_t, a.1 + (b.1 - a.1) * keep_t);
+                    let sgm = &mut final_routes[i].segments[si];
+                    if end_free {
+                        sgm.end = nb;
+                    } else {
+                        sgm.start = nb;
+                    }
+                }
+                here += 1;
+            }
+            if here > 0 {
+                let r = &mut final_routes[i];
+                r.path_spans.clear();
+                r.path_parents.clear();
+                r.via_spans.clear();
+                dropped += here;
+            }
+        }
+        if dropped > 0 {
+            info!("free-end sweep: {dropped} dangling segment(s) removed");
+        }
+    }
 
     // 5.997. SINGLE-LAYER VIA SWEEP: rips and dangle-trims can take a
     // via's far-layer copper without taking the via — it then bridges
@@ -16962,6 +17151,21 @@ fn validate_and_rip(
                 < gap - 1e-6
         };
 
+        // Is `pt` on the pad's copper, give or take `slack`? Judged on
+        // the pad's real outline: a round or oval pad does not reach
+        // the corners of its bounding box, and a track end parked in
+        // such a corner is a dangling end to KiCad.
+        let pad_holds = |p: &PadRect, pt: (f64, f64), slack: f64| -> bool {
+            let rc = p.corner_r.min(p.hx).min(p.hy);
+            let dx = ((pt.0 - p.cx).abs() - (p.hx - rc)).max(0.0);
+            let dy = ((pt.1 - p.cy).abs() - (p.hy - rc)).max(0.0);
+            if rc <= 0.0 {
+                dx < slack && dy < slack
+            } else {
+                dx.hypot(dy) < rc + slack
+            }
+        };
+
         let mut ripped = 0usize;
         let mut whole_rip_mode = false;
         loop {
@@ -17113,8 +17317,7 @@ fn validate_and_rip(
                                 touched = pad_rects.iter().any(|p| {
                                     p.net == Some(net_id)
                                         && pad_on_layer(p, sa.layer)
-                                        && (pt.0 - p.cx).abs() < p.hx + 0.01
-                                        && (pt.1 - p.cy).abs() < p.hy + 0.01
+                                        && pad_holds(p, pt, 0.01)
                                 });
                             }
                             if !touched {
@@ -17167,8 +17370,7 @@ fn validate_and_rip(
                                         }) || pad_rects.iter().any(|p| {
                                             p.net == Some(net_id)
                                                 && pad_on_layer(p, layer)
-                                                && (q.0 - p.cx).abs() < p.hx + own_half - 0.001
-                                                && (q.1 - p.cy).abs() < p.hy + own_half - 0.001
+                                                && pad_holds(p, q, own_half - 0.001)
                                         })
                                     };
                                 let mut count = 0usize;
