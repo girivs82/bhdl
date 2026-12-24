@@ -2640,6 +2640,29 @@ fn kicad_starved_pads(
                     if sg.layer != layer {
                         continue;
                     }
+                    // KiCad only asks the tracks CONNECTED to the pad
+                    // (GetConnectedTracks): copper that touches the pad
+                    // itself. A track that merely starts in the relief
+                    // gap is no spoke (measured, mixer seed 1: the second
+                    // leg of a dog-leg began 0.38mm from the centre of a
+                    // 0.5mm-tall pad, was counted here, and the pad
+                    // shipped with KiCad's "spoke count 2; actual 1").
+                    let to_local = |p: (f64, f64)| -> (f64, f64) {
+                        let (dx, dy) = (p.0 - gx, p.1 - gy);
+                        (dx * co + dy * sn, -dx * sn + dy * co)
+                    };
+                    let on_pad = |p: (f64, f64)| -> bool {
+                        let l = to_local(p);
+                        l.0.abs() <= hw + 1e-6 && l.1.abs() <= hh + 1e-6
+                    };
+                    // An end on the pad, or the pad's centre on the track.
+                    let touches = on_pad(sg.start)
+                        || on_pad(sg.end)
+                        || crate::geom::point_segment_dist((gx, gy), sg.start, sg.end)
+                            <= sg.width_mm / 2.0;
+                    if !touches {
+                        continue;
+                    }
                     let a_in = pip(sg.start, &contour);
                     let b_in = pip(sg.end, &contour);
                     if (a_in && !b_in && in_fill(sg.end))
