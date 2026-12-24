@@ -5338,6 +5338,80 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                 }
             }
             let mut here = 0usize;
+            // FOLD-BACK first. A segment lying wholly on another one of
+            // the net (a run that doubles back over the track it came
+            // from) adds no copper, yet its far end stops mid-span of
+            // the host, which KiCad reports as a dangling end (mixer
+            // seed 1, `ch1_vol_w`). The host is cut at that end, so
+            // anything else landing there keeps a real junction, and
+            // the doubled segment goes. Each round removes one
+            // segment that another covers; the budget only guards
+            // against a pair of near-equal segments trading places.
+            let fold_budget = 2 * final_routes[i].segments.len() + 8;
+            for _ in 0..fold_budget {
+                let r = &final_routes[i];
+                let seg_len = |g: &RouteSegment| (g.end.0 - g.start.0).hypot(g.end.1 - g.start.1);
+                let mut hit: Option<(usize, usize)> = None;
+                'fold: for (si, sg) in r.segments.iter().enumerate() {
+                    let sl = seg_len(sg);
+                    if sl <= 0.01 {
+                        continue;
+                    }
+                    for (hi, h) in r.segments.iter().enumerate() {
+                        if hi == si || h.layer != sg.layer || h.width_mm + 1e-9 < sg.width_mm {
+                            continue;
+                        }
+                        let hl = seg_len(h);
+                        // Equal twins: only the later one is the copy.
+                        if hl < sl - 0.01 || ((hl - sl).abs() <= 0.01 && hi > si) {
+                            continue;
+                        }
+                        if geom::point_segment_dist(sg.start, h.start, h.end) <= 0.01
+                            && geom::point_segment_dist(sg.end, h.start, h.end) <= 0.01
+                        {
+                            hit = Some((si, hi));
+                            break 'fold;
+                        }
+                    }
+                }
+                let Some((si, hi)) = hit else { break };
+                let r = &mut final_routes[i];
+                let (sg, h) = (r.segments[si].clone(), r.segments[hi].clone());
+                let hl2 = (h.end.0 - h.start.0).powi(2) + (h.end.1 - h.start.1).powi(2);
+                let mut cuts: Vec<(f64, (f64, f64))> = [sg.start, sg.end]
+                    .into_iter()
+                    .filter(|q| {
+                        (q.0 - h.start.0).hypot(q.1 - h.start.1) > 0.01
+                            && (q.0 - h.end.0).hypot(q.1 - h.end.1) > 0.01
+                    })
+                    .map(|q| {
+                        let t = ((q.0 - h.start.0) * (h.end.0 - h.start.0)
+                            + (q.1 - h.start.1) * (h.end.1 - h.start.1))
+                            / hl2;
+                        (t, q)
+                    })
+                    .collect();
+                cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+                let mut from = h.start;
+                for (k, &(_, q)) in cuts.iter().enumerate() {
+                    let piece = RouteSegment { layer: h.layer, start: from, end: q, width_mm: h.width_mm };
+                    if k == 0 {
+                        r.segments[hi] = piece;
+                    } else {
+                        r.segments.push(piece);
+                    }
+                    from = q;
+                }
+                if !cuts.is_empty() {
+                    r.segments.push(RouteSegment { layer: h.layer, start: from, end: h.end, width_mm: h.width_mm });
+                }
+                debug!(
+                    "free-end sweep: '{}' ({:.3},{:.3})-({:.3},{:.3}) layer {} doubles another segment, removed",
+                    board.nets[i].name, sg.start.0, sg.start.1, sg.end.0, sg.end.1, sg.layer
+                );
+                r.segments.remove(si);
+                here += 1;
+            }
             loop {
                 let r = &final_routes[i];
                 let held = |e: (f64, f64), layer: usize, skip: usize| -> bool {
@@ -11606,7 +11680,20 @@ fn pour_net_free_end_trim(board: &Board, final_routes: &mut [Route]) -> usize {
         // a REAL junction — split the host segment at every such
         // landing (the sweep's own splitter runs before the
         // post-sweep rescue, so its joins arrive unsplit).
+        // Every split uses up one (track end, host) landing, so the
+        // count is bounded by the ends present at entry; past that the
+        // loop is not converging and must not hold the run.
+        let split_budget = 4 * final_routes[i].segments.len() + 16;
+        let mut splits = 0usize;
         loop {
+            if splits >= split_budget {
+                log::warn!(
+                    "final-trim: T-split on '{}' stopped after {} splits without settling",
+                    board.nets[i].name, splits
+                );
+                break;
+            }
+            splits += 1;
             let r = &final_routes[i];
             let mut split: Option<(usize, (f64, f64))> = None;
             'find_t: for sg in &r.segments {
@@ -11628,10 +11715,18 @@ fn pour_net_free_end_trim(board: &Board, final_routes: &mut [Route]) -> usize {
                             continue;
                         }
                         let q = (host.start.0 + t * dx, host.start.1 + t * dy);
+                        // "At an end" uses the SAME 0.01 reach as "on the
+                        // span". With a tighter end test, two track ends
+                        // a few µm apart beside one host split it in
+                        // turn for ever: each split moves the host's end
+                        // onto one of them, which puts the other back
+                        // just inside the span (mixer seed 1 never left
+                        // this loop). An end that close to a host's end
+                        // already touches it.
                         if (pt.0 - q.0).hypot(pt.1 - q.1) < 0.01
                             && (pt.0 - host.start.0).hypot(pt.1 - host.start.1)
-                                > 1e-6
-                            && (pt.0 - host.end.0).hypot(pt.1 - host.end.1) > 1e-6
+                                > 0.01
+                            && (pt.0 - host.end.0).hypot(pt.1 - host.end.1) > 0.01
                         {
                             split = Some((sk, pt));
                             break 'find_t;
