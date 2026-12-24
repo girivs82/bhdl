@@ -49,9 +49,16 @@ fn path_len(p: &[Pt]) -> f64 {
     p.windows(2).map(|s| s[0].dist(s[1])).sum()
 }
 
+/// Horizontal, vertical or diagonal, give or take a rounding step. A
+/// joint on a diagonal that was written out in nanometres is rarely
+/// exactly on it; asking for the exact form there adds a jog one
+/// nanometre long, which ships as a track of its own (mixer seed 1,
+/// KiCad `track_dangling` on each of them).
+const ANGLE_SLACK: Nm = 100;
+
 fn is_octilinear(a: Pt, b: Pt) -> bool {
     let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
-    dx == 0 || dy == 0 || dx == dy
+    dx <= ANGLE_SLACK || dy <= ANGLE_SLACK || (dx - dy).abs() <= ANGLE_SLACK
 }
 
 /// Ways to join two points with at most one 45-degree corner: the corner points to insert.

@@ -1995,6 +1995,9 @@ fn fracture_fill_spoked(
                         if in_rect {
                             continue;
                         }
+                        if pre_void.map_or(false, |pv| pv[r * cols + c]) {
+                            continue; // another pour's claim: see below
+                        }
                         copper[r * cols + c] = true;
                     }
                 }
@@ -2040,6 +2043,15 @@ fn fracture_fill_spoked(
                         px > rx0 && px < rx1 && py > ry0 && py < ry1
                     });
                     if in_rect {
+                        continue;
+                    }
+                    // Nor the strip another pour claims around its own
+                    // copper. The bar's tip was tested, its length was
+                    // not: a diagonal bar to a capacitor pad crossed
+                    // the corner of the bias pour's claim and shipped
+                    // 0.26 mm from that fill against the 0.3 mm rule
+                    // (mixer seed 7, KiCad zone-to-zone clearance).
+                    if pre_void.map_or(false, |pv| pv[r * cols + c]) {
                         continue;
                     }
                     copper[r * cols + c] = true;

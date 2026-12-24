@@ -241,6 +241,36 @@ pub fn tidy_board(board: &Board, routes: &[Route], eligible: &[bool]) -> Result<
     let (mut tracks, fixed_tracks): (Vec<board::Track>, Vec<board::Track>) =
         all_tracks.into_iter().partition(|t| mine(t.net) && t.a != t.b);
     ob.tracks = fixed_tracks;
+    // The pipeline calls two points the same within a micron fraction;
+    // written out, such a pair can round to neighbouring nanometres
+    // (a midpoint of two grid points sits exactly on the rounding
+    // edge). Read back as two points they make a false three-way
+    // joint, so a straight run stays in pieces and the nanometre
+    // between them ships as a track of its own (mixer seed 1: 22
+    // `track_dangling`). Give every such group one point.
+    {
+        const SNAP: geom::Nm = 8;
+        let mut seen: Map<(board::NetId, u8, geom::Nm, geom::Nm), Vec<geom::Pt>> = Map::new();
+        let mut snap = |net: board::NetId, layer: u8, q: geom::Pt| -> geom::Pt {
+            let (cx, cy) = (q.x.div_euclid(SNAP), q.y.div_euclid(SNAP));
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(v) = seen.get(&(net, layer, cx + dx, cy + dy)) {
+                        if let Some(&p) = v.iter().find(|p| (p.x - q.x).abs() <= SNAP / 2 && (p.y - q.y).abs() <= SNAP / 2) {
+                            return p;
+                        }
+                    }
+                }
+            }
+            seen.entry((net, layer, cx, cy)).or_default().push(q);
+            q
+        };
+        for t in tracks.iter_mut() {
+            t.a = snap(t.net, t.layer, t.a);
+            t.b = snap(t.net, t.layer, t.b);
+        }
+        tracks.retain(|t| t.a != t.b);
+    }
     let all_vias = std::mem::take(&mut ob.vias);
     let (vias, fixed_vias): (Vec<board::Via>, Vec<board::Via>) = all_vias.into_iter().partition(|v| mine(v.net));
     ob.vias = fixed_vias;

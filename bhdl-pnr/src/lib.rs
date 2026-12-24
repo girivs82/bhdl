@@ -5340,7 +5340,9 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     // step to open an escape, and a dozen of them in a row leave a
     // staircase (mixer seed 123, the supply net). Same rules as 5.91;
     // the sweeps below then clear anything it left loose.
+    probe_seg_at(&board, &final_routes, "before tidy 2");
     final_tidy(&board, &mut final_routes);
+    probe_seg_at(&board, &final_routes, "after tidy 2");
 
     // 5.9965. LAST FREE-END SWEEP. The trims above look at the ends
     // of a route's recorded paths. A stub can also sit in the MIDDLE
@@ -5584,6 +5586,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             info!("free-end sweep: {dropped} dangling segment(s) removed");
         }
     }
+    probe_seg_at(&board, &final_routes, "after free-end sweep");
 
     // 5.997. SINGLE-LAYER VIA SWEEP: rips and dangle-trims can take a
     // via's far-layer copper without taking the via — it then bridges
@@ -9316,6 +9319,26 @@ fn final_tidy(board: &Board, final_routes: &mut [Route]) {
 }
 
 fn probe_seg_at(board: &Board, final_routes: &[Route], tag: &str) {
+    if std::env::var("BHDL_PNR_PROBE_TINY").is_ok() {
+        let mut n = 0usize;
+        let mut first: Option<(String, (f64, f64))> = None;
+        for (i, r) in final_routes.iter().enumerate() {
+            for sg in &r.segments {
+                if (sg.start.0 - sg.end.0).hypot(sg.start.1 - sg.end.1) < 1e-4 {
+                    n += 1;
+                    first.get_or_insert_with(|| (board.nets[i].name.clone(), sg.start));
+                }
+            }
+        }
+        let mut per: Vec<(String, usize)> = Vec::new();
+        for (i, r) in final_routes.iter().enumerate() {
+            let k = r.segments.iter().filter(|sg| (sg.start.0 - sg.end.0).hypot(sg.start.1 - sg.end.1) < 1e-4).count();
+            if k > 0 {
+                per.push((board.nets[i].name.clone(), k));
+            }
+        }
+        log::info!("probe-tiny {tag}: {n} segment(s) under 0.1 um, first {first:?} {per:?}");
+    }
     let Some((px, py)) = std::env::var("BHDL_PNR_PROBE_SEG").ok().and_then(|v| {
         let (a, b) = v.split_once(',')?;
         Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?))
