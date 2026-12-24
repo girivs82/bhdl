@@ -2901,13 +2901,25 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                     None => true,
                     Some(on_signal) => on_signal && std::env::var("BHDL_PNR_OCTO_NO_POURS").is_err(),
                 };
-                n.pins.len() >= 2 && routed && !stamped_idx.contains(&i)
+                n.pins.len() >= 2 && routed
             })
+            .collect();
+        // A net that already carries certified channel copper (a rail
+        // or bus that runs through every column) is routed too, ON TOP
+        // of that copper: the router reads it as the net's own and
+        // only joins what is still apart. Withheld, those joins fell
+        // to the grid completion pass, which lays them in 0.3 mm
+        // stair-steps (mixer: 50 to 160 stair corners a board, nearly
+        // all on the supply and the mix bus).
+        let builds_on: Vec<bool> = (0..board.nets.len())
+            .map(|i| wanted[i] && stamped_idx.contains(&i))
             .collect();
         let mut kept: Vec<Route> = final_routes
             .iter()
             .enumerate()
-            .map(|(i, r)| if wanted[i] { Route::empty(r.net_id) } else { r.clone() })
+            .map(|(i, r)| {
+                if wanted[i] && !builds_on[i] { Route::empty(r.net_id) } else { r.clone() }
+            })
             .collect();
         // 5.25 PIN STRAPS on signal-layer pour nets, laid BEFORE the
         // router runs. The router leaves two pads of a pour net
@@ -2927,6 +2939,30 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         match routing::octo::route_board(&board, &kept, &wanted) {
             Ok(new_routes) => {
                 for (i, r) in new_routes.into_iter().enumerate() {
+                    if builds_on[i] {
+                        // Certified copper stays as it is; what the
+                        // router added joins it as one further span.
+                        let route = &mut final_routes[i];
+                        // Pin straps laid above went into `kept` only.
+                        let straps: Vec<RouteSegment> =
+                            kept[i].segments[route.segments.len().min(kept[i].segments.len())..].to_vec();
+                        let mut r = r;
+                        r.segments.extend(straps);
+                        let (s0, v0) = (route.segments.len(), route.vias.len());
+                        let (ns, nv) = (r.segments.len(), r.vias.len());
+                        if ns + nv == 0 {
+                            continue;
+                        }
+                        let structured = s0 == 0 || !route.path_spans.is_empty();
+                        route.segments.extend(r.segments);
+                        route.vias.extend(r.vias);
+                        if structured && ns > 0 {
+                            route.path_spans.push((s0, ns));
+                            route.path_parents.push(None);
+                            route.via_spans.push((v0, nv));
+                        }
+                        continue;
+                    }
                     if wanted[i] {
                         final_routes[i] = r;
                         // The router returns only what it added; the
@@ -3021,11 +3057,16 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                         // Same layer only: a copy of this track on
                         // the other face does not hold its end (the
                         // checker and KiCad both judge per layer).
+                        // And ON the other track's centre line, as the
+                        // checker judges it: "within its width" kept a
+                        // 0.05 mm nub whose stub had just been pruned
+                        // beside a neighbouring track (mixer seed 42),
+                        // and the checker then ripped the whole supply
+                        // net for that one loose end.
                         let attached = r.segments.iter().enumerate().any(|(sj, s2)| {
                             sj != si
                                 && s2.layer == sg.layer
-                                && geom::point_segment_dist(pt, s2.start, s2.end)
-                                    < s2.width_mm / 2.0 + 0.01
+                                && geom::point_segment_dist(pt, s2.start, s2.end) <= 0.01
                         });
                         if !attached {
                             drop = Some(si);
@@ -9240,7 +9281,10 @@ fn probe_seg_at(board: &Board, final_routes: &[Route], tag: &str) {
     for (ni, r) in final_routes.iter().enumerate() {
         for sg in &r.segments {
             if geom::point_segment_dist((px, py), sg.start, sg.end) < 0.2 {
-                hits.push(format!("'{}' l{}", board.nets[ni].name, sg.layer));
+                hits.push(format!(
+                    "'{}' l{} ({:.3},{:.3})-({:.3},{:.3}) w{:.2}",
+                    board.nets[ni].name, sg.layer, sg.start.0, sg.start.1, sg.end.0, sg.end.1, sg.width_mm
+                ));
             }
         }
     }
