@@ -1748,6 +1748,25 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         info!("Detailed placement: HPWL {:.1} -> {:.1}mm ({:.1}%)",
             wl0, wl1, (wl0 - wl1) / wl0 * 100.0);
     }
+    // 4.55 Pin-side (BHDL_PNR_PINSIDE=1): each free two-pad part goes
+    // beside the pin it serves, pads facing. Rigid block members stay
+    // where their block put them.
+    if std::env::var("BHDL_PNR_PINSIDE").is_ok() {
+        let mut movable = vec![true; board.components.len()];
+        for (ci, _) in &rigid_restore {
+            movable[*ci] = false;
+        }
+        let wl0 = placement::analytical::compute_hpwl(&board);
+        let moved = placement::pinside::place(&mut board, &movable);
+        if moved > 0 {
+            info!(
+                "Pin-side: {} part(s) set beside their pins, HPWL {:.1} -> {:.1}mm",
+                moved,
+                wl0,
+                placement::analytical::compute_hpwl(&board)
+            );
+        }
+    }
     // 4.6 Alignment (BHDL_PNR_ALIGN=1): free parts join a near
     // neighbour's centre line, so the placement reads as rows and
     // columns. Rigid block members stay where their block put them.
