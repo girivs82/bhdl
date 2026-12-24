@@ -436,6 +436,7 @@ pub fn export_kicad_pcb_with_fills(
                     // PLACEMENT-AWARE own shape: a shaped region's
                     // fill exists only inside its union rects — the
                     // bbox frame is just the raster window.
+                    let foreign_claim = pre_void.clone();
                     let pre_void: Option<Vec<bool>> =
                         if net.plane_region_rects.is_empty() {
                             pre_void
@@ -469,6 +470,7 @@ pub fn export_kicad_pcb_with_fills(
                         &spokes,
                         &spoke_mask,
                         pre_void.as_deref(),
+                        foreign_claim.as_deref(),
                     )
                 }
             };
@@ -701,6 +703,7 @@ pub fn export_kicad_pcb_with_fills(
                                 None,
                                 &spokes2,
                                 &spoke_mask2,
+                                None,
                                 None,
                             ),
                         };
@@ -1785,7 +1788,7 @@ fn fracture_fill(
     anchors: &[(f64, f64)],
     mask: Option<&[(f64, f64)]>,
 ) -> Vec<Vec<(f64, f64)>> {
-    fracture_fill_spoked(x0, y0, x1, y1, holes, rects, anchors, mask, &[], &[], None)
+    fracture_fill_spoked(x0, y0, x1, y1, holes, rects, anchors, mask, &[], &[], None, None)
 }
 
 /// fracture_fill with thermal SPOKE paint-back: after voiding, cells
@@ -1805,6 +1808,11 @@ fn fracture_fill_spoked(
     spokes: &[(f64, f64, f64)],
     spoke_mask: &[(f64, f64, f64)],
     pre_void: Option<&[bool]>,
+    // The part of `pre_void` that is ANOTHER pour's claim (not this
+    // pour's own outline): spokes stay out of it. A spoke may still
+    // run past the pour's own outline, as it always has; cutting it
+    // there left a bias-pour pad with one spoke (mixer seed 123).
+    claim: Option<&[bool]>,
 ) -> Vec<Vec<(f64, f64)>> {
     // ONE VOID ENGINE: raster copper, trace copper components, punch
     // hole loops via the keyhole forest. See fill_copper_grid.
@@ -1995,7 +2003,7 @@ fn fracture_fill_spoked(
                         if in_rect {
                             continue;
                         }
-                        if pre_void.map_or(false, |pv| pv[r * cols + c]) {
+                        if claim.map_or(false, |pv| pv[r * cols + c]) {
                             continue; // another pour's claim: see below
                         }
                         copper[r * cols + c] = true;
@@ -2051,7 +2059,7 @@ fn fracture_fill_spoked(
                     // the corner of the bias pour's claim and shipped
                     // 0.26 mm from that fill against the 0.3 mm rule
                     // (mixer seed 7, KiCad zone-to-zone clearance).
-                    if pre_void.map_or(false, |pv| pv[r * cols + c]) {
+                    if claim.map_or(false, |pv| pv[r * cols + c]) {
                         continue;
                     }
                     copper[r * cols + c] = true;
@@ -3108,6 +3116,7 @@ pub(crate) fn emission_fill_polys(
         claim_all
     };
     // PLACEMENT-AWARE own shape (mirror of the writer).
+    let foreign_claim = pre_void.clone();
     let pre_void: Option<Vec<bool>> = if net.plane_region_rects.is_empty() {
         pre_void
     } else {
@@ -3149,6 +3158,7 @@ pub(crate) fn emission_fill_polys(
             &spokes,
             &spoke_mask,
             pre_void.as_deref(),
+            foreign_claim.as_deref(),
         );
         let d_new = kicad_starved_pads(
             board,

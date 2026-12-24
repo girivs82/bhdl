@@ -27,6 +27,10 @@ const STEP_MM: f64 = 0.5;
 const RAIL_PINS: usize = 8;
 /// Weight of a rail pad's distance against a signal pad's.
 const RAIL_WEIGHT: f64 = 0.25;
+/// What one crossing of two nets' straight connections costs, in mm of
+/// pad distance. Two nets that cross need a layer change somewhere; a
+/// person turns or shifts the part until they do not.
+const CROSS_MM: f64 = 4.0;
 /// A move must shorten the part's pad distances by at least this, mm.
 const MIN_GAIN_MM: f64 = 0.25;
 
@@ -188,6 +192,73 @@ pub fn place(board: &mut Board, movable: &[bool]) -> usize {
                     continue;
                 }
             }
+            // Straight connections of every other signal net as they
+            // stand now (shortest tree over the net's pins), to count
+            // what this part's own connections would cross.
+            let my_net_idx: Vec<usize> = board.components[k]
+                .pins
+                .iter()
+                .filter_map(|p| p.net.and_then(|id| net_idx.get(&id)).copied())
+                .collect();
+            let mut wires: Vec<((f64, f64), (f64, f64))> = Vec::new();
+            for (ni, net) in board.nets.iter().enumerate() {
+                if my_net_idx.contains(&ni) || net.pins.len() > RAIL_PINS || net.pins.len() < 2 {
+                    continue;
+                }
+                let pts: Vec<(f64, f64)> = net
+                    .pins
+                    .iter()
+                    .filter_map(|&(cid, pid)| {
+                        let c = &board.components[*idx_of.get(&cid)?];
+                        let op = c.pins.iter().find(|p| p.pin_id == pid && !p.unplaced)?;
+                        let (co, sn) = (c.theta.cos(), c.theta.sin());
+                        Some((c.x + op.dx * co - op.dy * sn, c.y + op.dx * sn + op.dy * co))
+                    })
+                    .collect();
+                if pts.len() < 2 {
+                    continue;
+                }
+                let mut in_tree = vec![false; pts.len()];
+                in_tree[0] = true;
+                for _ in 1..pts.len() {
+                    let mut pick: Option<(f64, usize, usize)> = None;
+                    for (a, pa) in pts.iter().enumerate().filter(|(a, _)| in_tree[*a]) {
+                        for (b, pb) in pts.iter().enumerate().filter(|(b, _)| !in_tree[*b]) {
+                            let d = (pa.0 - pb.0).hypot(pa.1 - pb.1);
+                            if pick.map_or(true, |m| d < m.0) {
+                                pick = Some((d, a, b));
+                            }
+                        }
+                    }
+                    let Some((_, a, b)) = pick else { break };
+                    in_tree[b] = true;
+                    wires.push((pts[a], pts[b]));
+                }
+            }
+            let crosses = |a: (f64, f64), b: (f64, f64)| -> usize {
+                let side = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| {
+                    (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+                };
+                wires
+                    .iter()
+                    .filter(|&&(c, d)| {
+                        side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
+                    })
+                    .count()
+            };
+            let crossings = |x: f64, y: f64, theta: f64| -> usize {
+                let (co, sn) = (theta.cos(), theta.sin());
+                pads.iter()
+                    .filter(|p| p.weight >= 1.0)
+                    .map(|p| {
+                        let (px, py) = (x + p.dx * co - p.dy * sn, y + p.dx * sn + p.dy * co);
+                        let near = p.others.iter().copied().min_by(|u, v| {
+                            (u.0 - px).hypot(u.1 - py).total_cmp(&(v.0 - px).hypot(v.1 - py))
+                        });
+                        near.map_or(0, |o| crosses((px, py), o))
+                    })
+                    .sum()
+            };
             let score = |x: f64, y: f64, theta: f64| -> f64 {
                 let (co, sn) = (theta.cos(), theta.sin());
                 pads.iter()
@@ -206,7 +277,7 @@ pub fn place(board: &mut Board, movable: &[bool]) -> usize {
                 let c = &board.components[k];
                 (c.x, c.y, c.theta)
             };
-            let base = score(x0, y0, t0);
+            let base = score(x0, y0, t0) + CROSS_MM * crossings(x0, y0, t0) as f64;
             let mut best: Option<(f64, f64, f64, f64)> = None;
             let steps = (REACH_MM / STEP_MM).round() as i64;
             let half_pi = std::f64::consts::FRAC_PI_2;
@@ -217,6 +288,12 @@ pub fn place(board: &mut Board, movable: &[bool]) -> usize {
                         for q in 0..4 {
                             let theta = q as f64 * half_pi;
                             let s = score(x, y, theta);
+                            if s > base - MIN_GAIN_MM
+                                || best.map_or(false, |b| s >= b.0 - 1e-9)
+                            {
+                                continue;
+                            }
+                            let s = s + CROSS_MM * crossings(x, y, theta) as f64;
                             if s > base - MIN_GAIN_MM
                                 || best.map_or(false, |b| s >= b.0 - 1e-9)
                             {
@@ -251,6 +328,153 @@ pub fn place(board: &mut Board, movable: &[bool]) -> usize {
         }
         if !changed {
             break;
+        }
+    }
+    moves
+}
+
+/// Spacing of the positions tried for a hub, mm.
+const HUB_STEP_MM: f64 = 1.0;
+/// A hub moves only for at least this much shorter reach, mm.
+const HUB_MIN_GAIN_MM: f64 = 3.0;
+/// ...and only when the reach falls to this fraction of what it was. The
+/// measure sees a part of the picture (pins with a target), so it overrules
+/// the analytical solve only where that solve is plainly off: a 20% gain
+/// on a microcontroller made the board worse (STM32 node: crossings 26 to
+/// 45), the mixer's master op-amp in the far corner is a 5x case.
+const HUB_MAX_RATIO: f64 = 0.5;
+
+/// Seat each free part with three or more pads (a chip) where its pins are
+/// closest to the fixed or many-pad parts they lead to. Returns the number
+/// of moves.
+///
+/// A person places the big parts first, by what they talk to: connectors,
+/// other chips, the supply entry. Two things make a wirelength sum blind to
+/// that. The small parts around a chip hold it where it is (each is "the
+/// nearest pin" of its net), and a rail has a pin near every spot on the
+/// board, so the supply pulls nowhere. Here the small free parts are looked
+/// through (a pin's target is the many-pad part on the far side of the
+/// resistor), and a rail pin's target is the nearest many-pad part on that
+/// rail. The small parts follow in [`place`].
+pub fn place_hubs(board: &mut Board, movable: &[bool]) -> usize {
+    let n = board.components.len();
+    let idx_of: HashMap<ComponentId, usize> =
+        board.components.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+    let net_idx: HashMap<NetId, usize> =
+        board.nets.iter().enumerate().map(|(i, nt)| (nt.id, i)).collect();
+    let placed_pins = |k: usize| board.components[k].pins.iter().filter(|p| !p.unplaced).count();
+    let is_movable = |k: usize| {
+        movable.get(k).copied().unwrap_or(false) && board.components[k].placement.is_free()
+    };
+    // A small free part: it follows its chip, so it anchors nothing.
+    let small: Vec<bool> = (0..n).map(|k| is_movable(k) && placed_pins(k) == 2).collect();
+    let mut hubs: Vec<usize> = (0..n).filter(|&k| is_movable(k) && placed_pins(k) >= 3).collect();
+    hubs.sort_by_key(|&k| (std::cmp::Reverse(placed_pins(k)), k));
+    let (bw, bh) = (board.config.outline.width(), board.config.outline.height());
+    let pin_count: Vec<usize> = (0..n).map(|k| placed_pins(k)).collect();
+
+    let mut moves = 0usize;
+    for &k in &hubs {
+        // Per hub pin: its offset and the anchor pins it leads to.
+        let pin_pos = |ci: usize, pid| -> Option<(f64, f64)> {
+            let c = &board.components[ci];
+            let op = c.pins.iter().find(|p| p.pin_id == pid && !p.unplaced)?;
+            let (co, sn) = (c.theta.cos(), c.theta.sin());
+            Some((c.x + op.dx * co - op.dy * sn, c.y + op.dx * sn + op.dy * co))
+        };
+        let mut pins: Vec<(f64, f64, Vec<(f64, f64)>)> = Vec::new();
+        for pin in board.components[k].pins.iter().filter(|p| !p.unplaced) {
+            let Some(&ni) = pin.net.and_then(|id| net_idx.get(&id)) else { continue };
+            let net = &board.nets[ni];
+            let rail = net.pins.len() > RAIL_PINS;
+            let mut targets: Vec<(f64, f64)> = Vec::new();
+            for &(cid, pid) in &net.pins {
+                let Some(&ci) = idx_of.get(&cid) else { continue };
+                if ci == k {
+                    continue;
+                }
+                if !small[ci] {
+                    targets.extend(pin_pos(ci, pid));
+                } else if !rail {
+                    // Look through the small part to what its other pad leads to.
+                    for other in board.components[ci].pins.iter().filter(|p| !p.unplaced && p.pin_id != pid) {
+                        let Some(&nj) = other.net.and_then(|id| net_idx.get(&id)) else { continue };
+                        if nj == ni || board.nets[nj].pins.len() > RAIL_PINS {
+                            continue;
+                        }
+                        for &(c2, p2) in &board.nets[nj].pins {
+                            let Some(&cj) = idx_of.get(&c2) else { continue };
+                            if cj != k && cj != ci && !small[cj] {
+                                targets.extend(pin_pos(cj, p2));
+                            }
+                        }
+                    }
+                }
+            }
+            if !targets.is_empty() {
+                pins.push((pin.dx, pin.dy, targets));
+            }
+        }
+        // Judged on too few of its pins, a part would be moved blind.
+        if pins.is_empty() || 2 * pins.len() < pin_count[k] {
+            continue;
+        }
+        let score = |x: f64, y: f64, theta: f64| -> f64 {
+            let (co, sn) = (theta.cos(), theta.sin());
+            pins.iter()
+                .map(|(dx, dy, targets)| {
+                    let (px, py) = (x + dx * co - dy * sn, y + dx * sn + dy * co);
+                    targets
+                        .iter()
+                        .map(|&(tx, ty)| (tx - px).hypot(ty - py))
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .sum()
+        };
+        let (x0, y0, t0) = {
+            let c = &board.components[k];
+            (c.x, c.y, c.theta)
+        };
+        let base = score(x0, y0, t0);
+        let mut best: Option<(f64, f64, f64, f64)> = None;
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let (nx, ny) = ((bw / HUB_STEP_MM) as i64, (bh / HUB_STEP_MM) as i64);
+        for iy in 0..=ny {
+            for ix in 0..=nx {
+                let (x, y) = (ix as f64 * HUB_STEP_MM, iy as f64 * HUB_STEP_MM);
+                for q in 0..4 {
+                    let theta = q as f64 * half_pi;
+                    let s = score(x, y, theta);
+                    if s > base - HUB_MIN_GAIN_MM || s > base * HUB_MAX_RATIO || best.map_or(false, |b| s >= b.0 - 1e-9) {
+                        continue;
+                    }
+                    let c = &mut board.components[k];
+                    c.x = x;
+                    c.y = y;
+                    c.theta = theta;
+                    if is_legal(board, k) {
+                        best = Some((s, x, y, theta));
+                    }
+                }
+            }
+        }
+        let c = &mut board.components[k];
+        match best {
+            Some((sc, x, y, theta)) => {
+                c.x = x;
+                c.y = y;
+                c.theta = theta;
+                moves += 1;
+                log::info!(
+                    "Pin-side hub '{}': ({x0:.1},{y0:.1}) -> ({x:.1},{y:.1}), pin reach {base:.1} -> {sc:.1} mm over {} pin(s)",
+                    c.refdes, pins.len()
+                );
+            }
+            None => {
+                c.x = x0;
+                c.y = y0;
+                c.theta = t0;
+            }
         }
     }
     moves

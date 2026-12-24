@@ -1757,6 +1757,12 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             movable[*ci] = false;
         }
         let wl0 = placement::analytical::compute_hpwl(&board);
+        if std::env::var("BHDL_PNR_NO_HUBS").is_err() {
+            let hubs = placement::pinside::place_hubs(&mut board, &movable);
+            if hubs > 0 {
+                info!("Pin-side: {hubs} chip(s) moved toward the parts their pins lead to");
+            }
+        }
         let moved = placement::pinside::place(&mut board, &movable);
         if moved > 0 {
             info!(
@@ -2251,6 +2257,48 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                             })
                         })
                         .collect();
+                    // With the octo backend the test is on the pad's
+                    // own surroundings instead of the package's pin
+                    // count: a pad is pocketed only when pads of other
+                    // nets on its own part stand so close on two or
+                    // more sides that no fill web passes between
+                    // (two clearances plus the minimum web). A jack's
+                    // sleeve pad, 5 mm from its neighbours, is not: the
+                    // back pour reaches its barrel by itself. Counting
+                    // it made every jack and pot ground pad a routed
+                    // sink, and since the kept pads are routed as ONE
+                    // net, a ground track ran 44 mm along the jack row
+                    // and looped back (mixer seed 7, the user's "why
+                    // this loop?").
+                    let pockets: Vec<(ComponentId, PinId)> = if routing::octo::enabled() {
+                        let zc = 0.3f64.max(board.config.min_spacing_mm);
+                        let web = 2.0 * zc + 0.25;
+                        pockets
+                            .into_iter()
+                            .filter(|&(cid, pid)| {
+                                let Some(c) = board.components.iter().find(|c| c.id == cid) else {
+                                    return false;
+                                };
+                                let Some(me) = c.pins.iter().find(|p| p.pin_id == pid) else {
+                                    return false;
+                                };
+                                let half = |p: &crate::types::PinPosition| {
+                                    p.pad.as_ref().map_or(0.25, |pd| pd.width_mm.max(pd.height_mm) / 2.0)
+                                };
+                                let close = c
+                                    .pins
+                                    .iter()
+                                    .filter(|p| p.pin_id != pid && !p.unplaced && p.net != me.net)
+                                    .filter(|p| {
+                                        (p.dx - me.dx).hypot(p.dy - me.dy) - half(p) - half(me) < web
+                                    })
+                                    .count();
+                                close >= 2
+                            })
+                            .collect()
+                    } else {
+                        pockets
+                    };
                     for &(cid, pid) in &pockets {
                         keep.push((cid, pid));
                         // Nearest same-net pad on ANOTHER component =

@@ -80,6 +80,9 @@ pub fn route_board(board: &Board, existing: &[Route], wanted: &[bool]) -> Result
 
     let mut params = route::Params::default();
     params.skip_nets = skip;
+    if let Some(v) = env_f64("BHDL_PNR_OCTO_PAD_HALO") {
+        params.pad_halo = v;
+    }
     if let Some(v) = env_f64("BHDL_PNR_OCTO_VIA_COST") {
         params.via_cost = v;
     }
@@ -420,6 +423,7 @@ pub fn tidy_board(board: &Board, routes: &[Route], eligible: &[bool]) -> Result<
     let before: f64 = wires.iter().map(|w| w.pts.windows(2).map(|s| s[0].dist(s[1])).sum::<f64>()).sum();
     let corners_before: usize = wires.iter().map(|w| w.pts.len().saturating_sub(2)).sum();
     let mut t = tidy::Tidy::new(index::build(&ob, true), wires, &vias, |_| clearance);
+    t.pad_halo = geom::mm(env_f64("BHDL_PNR_OCTO_PAD_HALO").unwrap_or(route::Params::default().pad_halo));
     // The untouched rings still occupy space.
     for u in &untouched {
         t.ix.add(u.shape(), u.net, 1 << u.layer, index::Kind::Track, clearance, index::Ref::None);
