@@ -102,8 +102,91 @@ pub fn place(board: &mut Board, movable: &[bool]) -> usize {
                     others,
                 });
             }
-            if pads.is_empty() || targets.is_empty() {
+            if pads.is_empty() {
                 continue;
+            }
+            if targets.is_empty() {
+                // Every pad is on a rail: a supply capacitor. It belongs
+                // beside a part with three or more pads that has pins on
+                // all of its rails (the chip it decouples, or the supply
+                // entry), and beside the one that has the fewest such
+                // capacitors already, so each chip gets its own. Its
+                // pads are then measured to that part's pins only, at
+                // full weight.
+                let my_nets: Vec<usize> = board.components[k]
+                    .pins
+                    .iter()
+                    .filter(|p| !p.unplaced)
+                    .filter_map(|p| p.net.and_then(|id| net_idx.get(&id)).copied())
+                    .collect();
+                let rail_only = |ci: usize| -> bool {
+                    let c = &board.components[ci];
+                    let placed: Vec<_> = c.pins.iter().filter(|p| !p.unplaced).collect();
+                    placed.len() == 2
+                        && placed.iter().all(|p| {
+                            p.net
+                                .and_then(|id| net_idx.get(&id))
+                                .map_or(false, |ni| my_nets.contains(ni))
+                        })
+                };
+                // (hub index, its pins on my nets as (net index, x, y))
+                let mut hubs: Vec<(usize, Vec<(usize, f64, f64)>)> = Vec::new();
+                for (ci, c) in board.components.iter().enumerate() {
+                    if ci == k || c.pins.iter().filter(|p| !p.unplaced).count() < 3 {
+                        continue;
+                    }
+                    let (co, sn) = (c.theta.cos(), c.theta.sin());
+                    let on: Vec<(usize, f64, f64)> = c
+                        .pins
+                        .iter()
+                        .filter(|p| !p.unplaced)
+                        .filter_map(|p| {
+                            let ni = *p.net.and_then(|id| net_idx.get(&id))?;
+                            my_nets.contains(&ni).then(|| {
+                                (ni, c.x + p.dx * co - p.dy * sn, c.y + p.dx * sn + p.dy * co)
+                            })
+                        })
+                        .collect();
+                    if my_nets.iter().all(|ni| on.iter().any(|o| o.0 == *ni)) {
+                        hubs.push((ci, on));
+                    }
+                }
+                let served = |on: &[(usize, f64, f64)]| -> usize {
+                    (0..n)
+                        .filter(|&ci| ci != k && rail_only(ci))
+                        .filter(|&ci| {
+                            let c = &board.components[ci];
+                            on.iter().any(|&(_, x, y)| (c.x - x).hypot(c.y - y) <= REACH_MM)
+                        })
+                        .count()
+                };
+                let counts: Vec<usize> = hubs.iter().map(|h| served(&h.1)).collect();
+                let Some(&least) = counts.iter().min() else { continue };
+                let mut hub_pins: Vec<(usize, f64, f64)> = Vec::new();
+                for (h, _) in hubs.iter().zip(&counts).filter(|(_, &cnt)| cnt == least) {
+                    hub_pins.extend(h.1.iter().copied());
+                }
+                let mut pi = 0usize;
+                for pin in board.components[k].pins.iter().filter(|p| !p.unplaced) {
+                    let Some(&ni) = pin.net.and_then(|id| net_idx.get(&id)) else { continue };
+                    // `pads` holds only pins whose net has another pin;
+                    // match by offset to stay in step with it.
+                    let Some(pad) = pads.get_mut(pi) else { break };
+                    if (pad.dx - pin.dx).abs() > 1e-12 || (pad.dy - pin.dy).abs() > 1e-12 {
+                        continue;
+                    }
+                    pi += 1;
+                    let mine: Vec<(f64, f64)> =
+                        hub_pins.iter().filter(|h| h.0 == ni).map(|h| (h.1, h.2)).collect();
+                    if !mine.is_empty() {
+                        pad.others = mine;
+                        pad.weight = 1.0;
+                    }
+                }
+                targets.extend(hub_pins.iter().map(|h| (h.1, h.2)));
+                if targets.is_empty() {
+                    continue;
+                }
             }
             let score = |x: f64, y: f64, theta: f64| -> f64 {
                 let (co, sn) = (theta.cos(), theta.sin());

@@ -3363,6 +3363,17 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         }
     }
 
+    // 5.91. FINAL TIDY (octo backend). The router tidies its own wires,
+    // but completion, escapes, shoves and recovery add copper after it,
+    // and that copper used to ship as drawn: hairpins that go out and
+    // come straight back, zigzag kinks, 0.3 mm stair-steps. Every
+    // ordinary signal track is redrawn here between its fixed points
+    // (pads, vias, junctions) in straight-plus-diagonal form wherever
+    // the exact clearance rules allow. Pour and plane nets are left
+    // alone: their tracks may end in fill. The checks below still run
+    // on the result.
+    final_tidy(&board, &mut final_routes);
+
     probe_seg_at(&board, &final_routes, "before 5.92.");
     // 5.92. Plane-drop REPAIR: recovery's new copper can have made an
     // original drop site illegal (validator amputates the stub), and
@@ -5323,6 +5334,13 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     }
 
 
+
+    // 5.9964. FINAL TIDY, second run. The pour repairs above still
+    // move signal copper: each "shove" bumps a run aside by one grid
+    // step to open an escape, and a dozen of them in a row leave a
+    // staircase (mixer seed 123, the supply net). Same rules as 5.91;
+    // the sweeps below then clear anything it left loose.
+    final_tidy(&board, &mut final_routes);
 
     // 5.9965. LAST FREE-END SWEEP. The trims above look at the ends
     // of a route's recorded paths. A stub can also sit in the MIDDLE
@@ -9270,6 +9288,33 @@ fn signal_free_end_trim(board: &Board, final_routes: &mut [Route]) -> usize {
 /// layers — the shipping via_dangling shape. Log-only.
 /// Stage probe: with BHDL_PNR_PROBE_SEG="x,y", name every track that
 /// passes within 0.2mm of that point, at each stage it is called from.
+/// Redraw every ordinary signal track between its fixed points in
+/// straight-plus-diagonal form (octo backend only; see pass 5.91).
+fn final_tidy(board: &Board, final_routes: &mut [Route]) {
+    if !routing::octo::enabled() || std::env::var("BHDL_PNR_NO_FINAL_TIDY").is_ok() {
+        return;
+    }
+    let eligible: Vec<bool> = board
+        .nets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| n.plane_layer.is_none() && !final_routes[i].segments.is_empty())
+        .collect();
+    match routing::octo::tidy_board(board, final_routes, &eligible) {
+        Ok(redrawn) => {
+            for (i, segs) in redrawn.into_iter().enumerate() {
+                let Some(segs) = segs else { continue };
+                let r = &mut final_routes[i];
+                r.segments = segs;
+                r.path_spans.clear();
+                r.path_parents.clear();
+                r.via_spans.clear();
+            }
+        }
+        Err(e) => log::warn!("final tidy: board could not be read back ({e}); tracks left as drawn"),
+    }
+}
+
 fn probe_seg_at(board: &Board, final_routes: &[Route], tag: &str) {
     let Some((px, py)) = std::env::var("BHDL_PNR_PROBE_SEG").ok().and_then(|v| {
         let (a, b) = v.split_once(',')?;
