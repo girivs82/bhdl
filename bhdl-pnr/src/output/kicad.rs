@@ -2582,7 +2582,6 @@ fn kicad_starved_pads(
         }
         inside
     };
-    let in_fill = |pt: (f64, f64)| -> bool { polys.iter().any(|p| pip(pt, p)) };
     let mut out: Vec<(f64, f64)> = Vec::new();
     for comp in &board.components {
         let (co, sn) = (comp.theta.cos(), comp.theta.sin());
@@ -2634,10 +2633,15 @@ fn kicad_starved_pads(
             // Crossings per fill outline, counted on the exact rounded
             // rect (see `outline_crossings`).
             let mut spokes = 0usize;
-            for poly in polys {
+            // The fill pieces that reach this pad. Each piece of a
+            // region pour ships as a zone of its own, and KiCad asks
+            // whether a track lands in THE zone under test.
+            let mut contact: Vec<usize> = Vec::new();
+            for (pi, poly) in polys.iter().enumerate() {
                 let c = outline_crossings(poly, (gx, gy), (co, sn), ix, iy, cr);
                 if c >= 2 {
                     spokes += c / 2;
+                    contact.push(pi);
                 }
             }
             if spokes == 0 {
@@ -2685,9 +2689,13 @@ fn kicad_starved_pads(
                     }
                     let a_in = pip(sg.start, &contour);
                     let b_in = pip(sg.end, &contour);
-                    if (a_in && !b_in && in_fill(sg.end))
-                        || (b_in && !a_in && in_fill(sg.start))
-                    {
+                    // The far end must land in a piece that itself
+                    // reaches the pad: a track to ANOTHER piece of the
+                    // pour is no spoke of this one (mixer seed 123: one
+                    // fill finger from the right, a track to a piece
+                    // on the left, KiCad "spoke count 2; actual 1").
+                    let lands = |pt: (f64, f64)| contact.iter().any(|&pi| pip(pt, &polys[pi]));
+                    if (a_in && !b_in && lands(sg.end)) || (b_in && !a_in && lands(sg.start)) {
                         track_spokes += 1;
                     }
                 }
