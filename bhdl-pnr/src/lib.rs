@@ -1748,6 +1748,31 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         info!("Detailed placement: HPWL {:.1} -> {:.1}mm ({:.1}%)",
             wl0, wl1, (wl0 - wl1) / wl0 * 100.0);
     }
+    // 4.55 Pin-side (BHDL_PNR_PINSIDE=1): each free two-pad part goes
+    // beside the pin it serves, pads facing. Rigid block members stay
+    // where their block put them.
+    if std::env::var("BHDL_PNR_PINSIDE").is_ok() {
+        let mut movable = vec![true; board.components.len()];
+        for (ci, _) in &rigid_restore {
+            movable[*ci] = false;
+        }
+        let wl0 = placement::analytical::compute_hpwl(&board);
+        if std::env::var("BHDL_PNR_NO_HUBS").is_err() {
+            let hubs = placement::pinside::place_hubs(&mut board, &movable);
+            if hubs > 0 {
+                info!("Pin-side: {hubs} chip(s) moved toward the parts their pins lead to");
+            }
+        }
+        let moved = placement::pinside::place(&mut board, &movable);
+        if moved > 0 {
+            info!(
+                "Pin-side: {} part(s) set beside their pins, HPWL {:.1} -> {:.1}mm",
+                moved,
+                wl0,
+                placement::analytical::compute_hpwl(&board)
+            );
+        }
+    }
     // 4.6 Alignment (BHDL_PNR_ALIGN=1): free parts join a near
     // neighbour's centre line, so the placement reads as rows and
     // columns. Rigid block members stay where their block put them.
@@ -2232,6 +2257,48 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                             })
                         })
                         .collect();
+                    // With the octo backend the test is on the pad's
+                    // own surroundings instead of the package's pin
+                    // count: a pad is pocketed only when pads of other
+                    // nets on its own part stand so close on two or
+                    // more sides that no fill web passes between
+                    // (two clearances plus the minimum web). A jack's
+                    // sleeve pad, 5 mm from its neighbours, is not: the
+                    // back pour reaches its barrel by itself. Counting
+                    // it made every jack and pot ground pad a routed
+                    // sink, and since the kept pads are routed as ONE
+                    // net, a ground track ran 44 mm along the jack row
+                    // and looped back (mixer seed 7, the user's "why
+                    // this loop?").
+                    let pockets: Vec<(ComponentId, PinId)> = if routing::octo::enabled() {
+                        let zc = 0.3f64.max(board.config.min_spacing_mm);
+                        let web = 2.0 * zc + 0.25;
+                        pockets
+                            .into_iter()
+                            .filter(|&(cid, pid)| {
+                                let Some(c) = board.components.iter().find(|c| c.id == cid) else {
+                                    return false;
+                                };
+                                let Some(me) = c.pins.iter().find(|p| p.pin_id == pid) else {
+                                    return false;
+                                };
+                                let half = |p: &crate::types::PinPosition| {
+                                    p.pad.as_ref().map_or(0.25, |pd| pd.width_mm.max(pd.height_mm) / 2.0)
+                                };
+                                let close = c
+                                    .pins
+                                    .iter()
+                                    .filter(|p| p.pin_id != pid && !p.unplaced && p.net != me.net)
+                                    .filter(|p| {
+                                        (p.dx - me.dx).hypot(p.dy - me.dy) - half(p) - half(me) < web
+                                    })
+                                    .count();
+                                close >= 2
+                            })
+                            .collect()
+                    } else {
+                        pockets
+                    };
                     for &(cid, pid) in &pockets {
                         keep.push((cid, pid));
                         // Nearest same-net pad on ANOTHER component =
@@ -2882,13 +2949,25 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                     None => true,
                     Some(on_signal) => on_signal && std::env::var("BHDL_PNR_OCTO_NO_POURS").is_err(),
                 };
-                n.pins.len() >= 2 && routed && !stamped_idx.contains(&i)
+                n.pins.len() >= 2 && routed
             })
+            .collect();
+        // A net that already carries certified channel copper (a rail
+        // or bus that runs through every column) is routed too, ON TOP
+        // of that copper: the router reads it as the net's own and
+        // only joins what is still apart. Withheld, those joins fell
+        // to the grid completion pass, which lays them in 0.3 mm
+        // stair-steps (mixer: 50 to 160 stair corners a board, nearly
+        // all on the supply and the mix bus).
+        let builds_on: Vec<bool> = (0..board.nets.len())
+            .map(|i| wanted[i] && stamped_idx.contains(&i))
             .collect();
         let mut kept: Vec<Route> = final_routes
             .iter()
             .enumerate()
-            .map(|(i, r)| if wanted[i] { Route::empty(r.net_id) } else { r.clone() })
+            .map(|(i, r)| {
+                if wanted[i] && !builds_on[i] { Route::empty(r.net_id) } else { r.clone() }
+            })
             .collect();
         // 5.25 PIN STRAPS on signal-layer pour nets, laid BEFORE the
         // router runs. The router leaves two pads of a pour net
@@ -2908,6 +2987,30 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         match routing::octo::route_board(&board, &kept, &wanted) {
             Ok(new_routes) => {
                 for (i, r) in new_routes.into_iter().enumerate() {
+                    if builds_on[i] {
+                        // Certified copper stays as it is; what the
+                        // router added joins it as one further span.
+                        let route = &mut final_routes[i];
+                        // Pin straps laid above went into `kept` only.
+                        let straps: Vec<RouteSegment> =
+                            kept[i].segments[route.segments.len().min(kept[i].segments.len())..].to_vec();
+                        let mut r = r;
+                        r.segments.extend(straps);
+                        let (s0, v0) = (route.segments.len(), route.vias.len());
+                        let (ns, nv) = (r.segments.len(), r.vias.len());
+                        if ns + nv == 0 {
+                            continue;
+                        }
+                        let structured = s0 == 0 || !route.path_spans.is_empty();
+                        route.segments.extend(r.segments);
+                        route.vias.extend(r.vias);
+                        if structured && ns > 0 {
+                            route.path_spans.push((s0, ns));
+                            route.path_parents.push(None);
+                            route.via_spans.push((v0, nv));
+                        }
+                        continue;
+                    }
                     if wanted[i] {
                         final_routes[i] = r;
                         // The router returns only what it added; the
@@ -3002,11 +3105,16 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                         // Same layer only: a copy of this track on
                         // the other face does not hold its end (the
                         // checker and KiCad both judge per layer).
+                        // And ON the other track's centre line, as the
+                        // checker judges it: "within its width" kept a
+                        // 0.05 mm nub whose stub had just been pruned
+                        // beside a neighbouring track (mixer seed 42),
+                        // and the checker then ripped the whole supply
+                        // net for that one loose end.
                         let attached = r.segments.iter().enumerate().any(|(sj, s2)| {
                             sj != si
                                 && s2.layer == sg.layer
-                                && geom::point_segment_dist(pt, s2.start, s2.end)
-                                    < s2.width_mm / 2.0 + 0.01
+                                && geom::point_segment_dist(pt, s2.start, s2.end) <= 0.01
                         });
                         if !attached {
                             drop = Some(si);
@@ -3302,6 +3410,17 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             }
         }
     }
+
+    // 5.91. FINAL TIDY (octo backend). The router tidies its own wires,
+    // but completion, escapes, shoves and recovery add copper after it,
+    // and that copper used to ship as drawn: hairpins that go out and
+    // come straight back, zigzag kinks, 0.3 mm stair-steps. Every
+    // ordinary signal track is redrawn here between its fixed points
+    // (pads, vias, junctions) in straight-plus-diagonal form wherever
+    // the exact clearance rules allow. Pour and plane nets are left
+    // alone: their tracks may end in fill. The checks below still run
+    // on the result.
+    final_tidy(&board, &mut final_routes);
 
     probe_seg_at(&board, &final_routes, "before 5.92.");
     // 5.92. Plane-drop REPAIR: recovery's new copper can have made an
@@ -5264,6 +5383,15 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
 
 
 
+    // 5.9964. FINAL TIDY, second run. The pour repairs above still
+    // move signal copper: each "shove" bumps a run aside by one grid
+    // step to open an escape, and a dozen of them in a row leave a
+    // staircase (mixer seed 123, the supply net). Same rules as 5.91;
+    // the sweeps below then clear anything it left loose.
+    probe_seg_at(&board, &final_routes, "before tidy 2");
+    final_tidy(&board, &mut final_routes);
+    probe_seg_at(&board, &final_routes, "after tidy 2");
+
     // 5.9965. LAST FREE-END SWEEP. The trims above look at the ends
     // of a route's recorded paths. A stub can also sit in the MIDDLE
     // of a path: a route that stopped in the corner of a round pad's
@@ -5319,6 +5447,80 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                 }
             }
             let mut here = 0usize;
+            // FOLD-BACK first. A segment lying wholly on another one of
+            // the net (a run that doubles back over the track it came
+            // from) adds no copper, yet its far end stops mid-span of
+            // the host, which KiCad reports as a dangling end (mixer
+            // seed 1, `ch1_vol_w`). The host is cut at that end, so
+            // anything else landing there keeps a real junction, and
+            // the doubled segment goes. Each round removes one
+            // segment that another covers; the budget only guards
+            // against a pair of near-equal segments trading places.
+            let fold_budget = 2 * final_routes[i].segments.len() + 8;
+            for _ in 0..fold_budget {
+                let r = &final_routes[i];
+                let seg_len = |g: &RouteSegment| (g.end.0 - g.start.0).hypot(g.end.1 - g.start.1);
+                let mut hit: Option<(usize, usize)> = None;
+                'fold: for (si, sg) in r.segments.iter().enumerate() {
+                    let sl = seg_len(sg);
+                    if sl <= 0.01 {
+                        continue;
+                    }
+                    for (hi, h) in r.segments.iter().enumerate() {
+                        if hi == si || h.layer != sg.layer || h.width_mm + 1e-9 < sg.width_mm {
+                            continue;
+                        }
+                        let hl = seg_len(h);
+                        // Equal twins: only the later one is the copy.
+                        if hl < sl - 0.01 || ((hl - sl).abs() <= 0.01 && hi > si) {
+                            continue;
+                        }
+                        if geom::point_segment_dist(sg.start, h.start, h.end) <= 0.01
+                            && geom::point_segment_dist(sg.end, h.start, h.end) <= 0.01
+                        {
+                            hit = Some((si, hi));
+                            break 'fold;
+                        }
+                    }
+                }
+                let Some((si, hi)) = hit else { break };
+                let r = &mut final_routes[i];
+                let (sg, h) = (r.segments[si].clone(), r.segments[hi].clone());
+                let hl2 = (h.end.0 - h.start.0).powi(2) + (h.end.1 - h.start.1).powi(2);
+                let mut cuts: Vec<(f64, (f64, f64))> = [sg.start, sg.end]
+                    .into_iter()
+                    .filter(|q| {
+                        (q.0 - h.start.0).hypot(q.1 - h.start.1) > 0.01
+                            && (q.0 - h.end.0).hypot(q.1 - h.end.1) > 0.01
+                    })
+                    .map(|q| {
+                        let t = ((q.0 - h.start.0) * (h.end.0 - h.start.0)
+                            + (q.1 - h.start.1) * (h.end.1 - h.start.1))
+                            / hl2;
+                        (t, q)
+                    })
+                    .collect();
+                cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+                let mut from = h.start;
+                for (k, &(_, q)) in cuts.iter().enumerate() {
+                    let piece = RouteSegment { layer: h.layer, start: from, end: q, width_mm: h.width_mm };
+                    if k == 0 {
+                        r.segments[hi] = piece;
+                    } else {
+                        r.segments.push(piece);
+                    }
+                    from = q;
+                }
+                if !cuts.is_empty() {
+                    r.segments.push(RouteSegment { layer: h.layer, start: from, end: h.end, width_mm: h.width_mm });
+                }
+                debug!(
+                    "free-end sweep: '{}' ({:.3},{:.3})-({:.3},{:.3}) layer {} doubles another segment, removed",
+                    board.nets[i].name, sg.start.0, sg.start.1, sg.end.0, sg.end.1, sg.layer
+                );
+                r.segments.remove(si);
+                here += 1;
+            }
             loop {
                 let r = &final_routes[i];
                 let held = |e: (f64, f64), layer: usize, skip: usize| -> bool {
@@ -5432,6 +5634,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             info!("free-end sweep: {dropped} dangling segment(s) removed");
         }
     }
+    probe_seg_at(&board, &final_routes, "after free-end sweep");
 
     // 5.997. SINGLE-LAYER VIA SWEEP: rips and dangle-trims can take a
     // via's far-layer copper without taking the via — it then bridges
@@ -9136,7 +9339,54 @@ fn signal_free_end_trim(board: &Board, final_routes: &mut [Route]) -> usize {
 /// layers — the shipping via_dangling shape. Log-only.
 /// Stage probe: with BHDL_PNR_PROBE_SEG="x,y", name every track that
 /// passes within 0.2mm of that point, at each stage it is called from.
+/// Redraw every ordinary signal track between its fixed points in
+/// straight-plus-diagonal form (octo backend only; see pass 5.91).
+fn final_tidy(board: &Board, final_routes: &mut [Route]) {
+    if !routing::octo::enabled() || std::env::var("BHDL_PNR_NO_FINAL_TIDY").is_ok() {
+        return;
+    }
+    let eligible: Vec<bool> = board
+        .nets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| n.plane_layer.is_none() && !final_routes[i].segments.is_empty())
+        .collect();
+    match routing::octo::tidy_board(board, final_routes, &eligible) {
+        Ok(redrawn) => {
+            for (i, segs) in redrawn.into_iter().enumerate() {
+                let Some(segs) = segs else { continue };
+                let r = &mut final_routes[i];
+                r.segments = segs;
+                r.path_spans.clear();
+                r.path_parents.clear();
+                r.via_spans.clear();
+            }
+        }
+        Err(e) => log::warn!("final tidy: board could not be read back ({e}); tracks left as drawn"),
+    }
+}
+
 fn probe_seg_at(board: &Board, final_routes: &[Route], tag: &str) {
+    if std::env::var("BHDL_PNR_PROBE_TINY").is_ok() {
+        let mut n = 0usize;
+        let mut first: Option<(String, (f64, f64))> = None;
+        for (i, r) in final_routes.iter().enumerate() {
+            for sg in &r.segments {
+                if (sg.start.0 - sg.end.0).hypot(sg.start.1 - sg.end.1) < 1e-4 {
+                    n += 1;
+                    first.get_or_insert_with(|| (board.nets[i].name.clone(), sg.start));
+                }
+            }
+        }
+        let mut per: Vec<(String, usize)> = Vec::new();
+        for (i, r) in final_routes.iter().enumerate() {
+            let k = r.segments.iter().filter(|sg| (sg.start.0 - sg.end.0).hypot(sg.start.1 - sg.end.1) < 1e-4).count();
+            if k > 0 {
+                per.push((board.nets[i].name.clone(), k));
+            }
+        }
+        log::info!("probe-tiny {tag}: {n} segment(s) under 0.1 um, first {first:?} {per:?}");
+    }
     let Some((px, py)) = std::env::var("BHDL_PNR_PROBE_SEG").ok().and_then(|v| {
         let (a, b) = v.split_once(',')?;
         Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?))
@@ -9147,7 +9397,10 @@ fn probe_seg_at(board: &Board, final_routes: &[Route], tag: &str) {
     for (ni, r) in final_routes.iter().enumerate() {
         for sg in &r.segments {
             if geom::point_segment_dist((px, py), sg.start, sg.end) < 0.2 {
-                hits.push(format!("'{}' l{}", board.nets[ni].name, sg.layer));
+                hits.push(format!(
+                    "'{}' l{} ({:.3},{:.3})-({:.3},{:.3}) w{:.2}",
+                    board.nets[ni].name, sg.layer, sg.start.0, sg.start.1, sg.end.0, sg.end.1, sg.width_mm
+                ));
             }
         }
     }
@@ -11587,7 +11840,20 @@ fn pour_net_free_end_trim(board: &Board, final_routes: &mut [Route]) -> usize {
         // a REAL junction — split the host segment at every such
         // landing (the sweep's own splitter runs before the
         // post-sweep rescue, so its joins arrive unsplit).
+        // Every split uses up one (track end, host) landing, so the
+        // count is bounded by the ends present at entry; past that the
+        // loop is not converging and must not hold the run.
+        let split_budget = 4 * final_routes[i].segments.len() + 16;
+        let mut splits = 0usize;
         loop {
+            if splits >= split_budget {
+                log::warn!(
+                    "final-trim: T-split on '{}' stopped after {} splits without settling",
+                    board.nets[i].name, splits
+                );
+                break;
+            }
+            splits += 1;
             let r = &final_routes[i];
             let mut split: Option<(usize, (f64, f64))> = None;
             'find_t: for sg in &r.segments {
@@ -11609,10 +11875,18 @@ fn pour_net_free_end_trim(board: &Board, final_routes: &mut [Route]) -> usize {
                             continue;
                         }
                         let q = (host.start.0 + t * dx, host.start.1 + t * dy);
+                        // "At an end" uses the SAME 0.01 reach as "on the
+                        // span". With a tighter end test, two track ends
+                        // a few µm apart beside one host split it in
+                        // turn for ever: each split moves the host's end
+                        // onto one of them, which puts the other back
+                        // just inside the span (mixer seed 1 never left
+                        // this loop). An end that close to a host's end
+                        // already touches it.
                         if (pt.0 - q.0).hypot(pt.1 - q.1) < 0.01
                             && (pt.0 - host.start.0).hypot(pt.1 - host.start.1)
-                                > 1e-6
-                            && (pt.0 - host.end.0).hypot(pt.1 - host.end.1) > 1e-6
+                                > 0.01
+                            && (pt.0 - host.end.0).hypot(pt.1 - host.end.1) > 0.01
                         {
                             split = Some((sk, pt));
                             break 'find_t;

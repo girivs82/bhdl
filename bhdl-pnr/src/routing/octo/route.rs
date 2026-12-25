@@ -40,11 +40,17 @@ pub struct Params {
     /// search leans toward the target and accepts a path up to that much
     /// costlier than the best one.
     pub heur_weight: u32,
+    /// Width, in millimetres, of the strip around another net's pad (beyond
+    /// the clearance rule) that a track should stay out of when it can; 0
+    /// turns the preference off.
+    pub pad_halo: f64,
+    /// Extra cost, as a fraction of length, of running inside that strip.
+    pub pad_halo_cost: f64,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { grid: 0, via_cost: 12.0, bend_cost: 0.4, pour_cost: 0.5, max_rounds: 40, verbose: false, no_tidy: false, skip_nets: Vec::new(), layer_bias: None, no_route_layers: 0, heur_weight: 24 }
+        Params { grid: 0, via_cost: 12.0, bend_cost: 0.4, pour_cost: 0.5, max_rounds: 40, verbose: false, no_tidy: false, skip_nets: Vec::new(), layer_bias: None, no_route_layers: 0, heur_weight: 24, pad_halo: 0.4, pad_halo_cost: 1.0 }
     }
 }
 
@@ -125,6 +131,8 @@ pub struct Router<'a> {
     classes: Vec<RClass>,
     stat_track: Vec<Vec<u32>>,
     stat_via: Vec<Vec<u32>>,
+    /// Like `stat_track`, for the strip around pads a track should avoid.
+    near_pad: Vec<Vec<u32>>,
     occ_track: Vec<Vec<u16>>,
     occ_via: Vec<Vec<u16>>,
     hist: Vec<Vec<u16>>,
@@ -215,6 +223,7 @@ impl<'a> Router<'a> {
             classes,
             stat_track: vec![vec![0; cells]; nrc * nl],
             stat_via: vec![vec![0; cells]; nrc],
+            near_pad: vec![vec![0; cells]; nrc * nl],
             occ_track: vec![vec![0; cells]; nrc * nl],
             occ_via: vec![vec![0; cells]; nrc],
             hist: vec![vec![0; cells]; nl],
@@ -427,6 +436,39 @@ impl<'a> Router<'a> {
         v == FREE || v == net + 3
     }
 
+    /// Is a track of `net` centred here closer to another net's pad than it
+    /// needs to be? Legal, but a person leaves more room when there is room.
+    fn hugs_pad(&mut self, rc: usize, l: usize, x: i32, y: i32, net: NetId) -> bool {
+        let c = self.cell(x, y);
+        let mut v = self.near_pad[rc * self.nl + l][c];
+        if v == 0 {
+            let cl = &self.classes[rc];
+            let p = self.pt(x, y);
+            let halo = mm(self.params.pad_halo);
+            let reach = cl.half_w + cl.margin + halo;
+            let area = BBox { x0: p.x, y0: p.y, x1: p.x, y1: p.y }.grown(reach + self.ix.max_clr.max(cl.clr));
+            let mut res = FREE;
+            self.ix.any_near(&area, 1 << l, |_, it| {
+                if it.kind != Kind::Pad {
+                    return false;
+                }
+                let d = core_dist(it.shape.verts(), &[p]) - it.shape.radius() as f64;
+                if d < (cl.clr.max(it.clr) + reach) as f64 {
+                    let owner = if it.net != 0 { it.net + 3 } else { BLOCKED };
+                    if res == FREE {
+                        res = owner;
+                    } else if res != owner {
+                        res = BLOCKED;
+                    }
+                }
+                res == BLOCKED
+            });
+            v = res;
+            self.near_pad[rc * self.nl + l][c] = v;
+        }
+        !(v == FREE || v == net + 3)
+    }
+
     fn via_ok(&mut self, rc: usize, x: i32, y: i32, net: NetId) -> bool {
         let c = self.cell(x, y);
         let mut v = self.stat_via[rc][c];
@@ -630,6 +672,7 @@ impl<'a> Router<'a> {
         let via_cost = (self.params.via_cost / gmm * STEP as f64) as u32;
         let bend_cost = (self.params.bend_cost / gmm * STEP as f64) as u32;
         let pour_pct = (self.params.pour_cost * 100.0) as u32;
+        let halo_pct = if self.params.pad_halo > 0.0 { (self.params.pad_halo_cost * 100.0) as u32 } else { 0 };
         let pres = self.pres;
         let tepoch = target;
         let hw = self.params.heur_weight;
@@ -708,6 +751,9 @@ impl<'a> Router<'a> {
                 }
                 if d != 8 && nd != d {
                     cost += bend_cost;
+                }
+                if halo_pct > 0 && self.hugs_pad(rc, l, nx, ny, net) {
+                    cost += base * halo_pct / 100;
                 }
                 let ng = gc.saturating_add(cost);
                 let ni = sidx(l, nx, ny, nd);
@@ -1046,6 +1092,7 @@ impl<'a> Router<'a> {
         }
         let board = self.board;
         let mut t = Tidy::new(index::build(board, true), wires, &vias, |net| board.class_of(net).clearance);
+        t.pad_halo = mm(self.params.pad_halo);
         if !self.params.no_tidy {
             t.run();
         }

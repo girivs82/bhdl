@@ -49,9 +49,16 @@ fn path_len(p: &[Pt]) -> f64 {
     p.windows(2).map(|s| s[0].dist(s[1])).sum()
 }
 
+/// Horizontal, vertical or diagonal, give or take a rounding step. A
+/// joint on a diagonal that was written out in nanometres is rarely
+/// exactly on it; asking for the exact form there adds a jog one
+/// nanometre long, which ships as a track of its own (mixer seed 1,
+/// KiCad `track_dangling` on each of them).
+const ANGLE_SLACK: Nm = 100;
+
 fn is_octilinear(a: Pt, b: Pt) -> bool {
     let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
-    dx == 0 || dy == 0 || dx == dy
+    dx <= ANGLE_SLACK || dy <= ANGLE_SLACK || (dx - dy).abs() <= ANGLE_SLACK
 }
 
 /// Ways to join two points with at most one 45-degree corner: the corner points to insert.
@@ -75,6 +82,9 @@ fn gentle(a: Pt, b: Pt, c: Pt) -> bool {
 pub struct Tidy {
     pub ix: Index,
     pub wires: Vec<Wire>,
+    /// Strip around another net's pad, beyond the clearance rule, that a
+    /// redraw may not move a wire into when the wire was clear of it.
+    pub pad_halo: Nm,
 }
 
 impl Tidy {
@@ -103,7 +113,7 @@ impl Tidy {
             }
             split.push(Wire { pts: cur, items: Vec::new(), ..w });
         }
-        let mut t = Tidy { ix, wires: split };
+        let mut t = Tidy { ix, wires: split, pad_halo: 0 };
         for wi in 0..t.wires.len() {
             simplify(&mut t.wires[wi].pts);
             t.index_wire(wi);
@@ -124,6 +134,14 @@ impl Tidy {
         pts.windows(2).all(|s| {
             let probe = index::probe(Shape::capsule(s[0], s[1], w.width / 2), w.net, 1 << w.layer, Kind::Track, w.clr);
             self.ix.conflict(&probe, 0, |_, _| false).is_none()
+        })
+    }
+
+    /// Does this stretch keep the extra room from every pad of another net?
+    fn roomy(&self, w: &Wire, pts: &[Pt]) -> bool {
+        pts.windows(2).all(|s| {
+            let probe = index::probe(Shape::capsule(s[0], s[1], w.width / 2), w.net, 1 << w.layer, Kind::Track, w.clr + self.pad_halo);
+            self.ix.conflict(&probe, 0, |_, it| it.kind != Kind::Pad).is_none()
         })
     }
 
@@ -168,6 +186,11 @@ impl Tidy {
                             continue;
                         }
                         if !self.legal(&w, &cand) {
+                            continue;
+                        }
+                        // Shorter is not better if it trades free room
+                        // beside a pad for a track at the minimum gap.
+                        if self.pad_halo > 0 && self.roomy(&w, old) && !self.roomy(&w, &cand) {
                             continue;
                         }
                         let mut pts = w.pts[..i].to_vec();

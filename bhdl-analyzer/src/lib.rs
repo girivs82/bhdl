@@ -555,6 +555,15 @@ fn visit_node_for_component_inference(
     use bhdl_ast::SyntaxKind;
     use component_inference::CircuitContext;
 
+    // An entity's `expansion { ... }` body is a TEMPLATE: its parts exist
+    // once per instance of the entity (minted by the expansion interpreter
+    // as `<instance>_<child>`), never on the board itself. Inferring them
+    // here shipped one extra, netless copy of every named child as a
+    // board-level part (the mixer carried 24 of them, four pots included).
+    if node.kind() == bhdl_ast::SyntaxKind::EXPANSION_BLOCK {
+        return;
+    }
+
     match node.kind() {
         bhdl_ast::SyntaxKind::FLOW_EXPR => {
             // Process flow expressions which contain inline component instantiations in v2.0

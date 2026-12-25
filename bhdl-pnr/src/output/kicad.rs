@@ -436,6 +436,7 @@ pub fn export_kicad_pcb_with_fills(
                     // PLACEMENT-AWARE own shape: a shaped region's
                     // fill exists only inside its union rects — the
                     // bbox frame is just the raster window.
+                    let foreign_claim = pre_void.clone();
                     let pre_void: Option<Vec<bool>> =
                         if net.plane_region_rects.is_empty() {
                             pre_void
@@ -469,6 +470,7 @@ pub fn export_kicad_pcb_with_fills(
                         &spokes,
                         &spoke_mask,
                         pre_void.as_deref(),
+                        foreign_claim.as_deref(),
                     )
                 }
             };
@@ -701,6 +703,7 @@ pub fn export_kicad_pcb_with_fills(
                                 None,
                                 &spokes2,
                                 &spoke_mask2,
+                                None,
                                 None,
                             ),
                         };
@@ -1785,7 +1788,7 @@ fn fracture_fill(
     anchors: &[(f64, f64)],
     mask: Option<&[(f64, f64)]>,
 ) -> Vec<Vec<(f64, f64)>> {
-    fracture_fill_spoked(x0, y0, x1, y1, holes, rects, anchors, mask, &[], &[], None)
+    fracture_fill_spoked(x0, y0, x1, y1, holes, rects, anchors, mask, &[], &[], None, None)
 }
 
 /// fracture_fill with thermal SPOKE paint-back: after voiding, cells
@@ -1805,6 +1808,11 @@ fn fracture_fill_spoked(
     spokes: &[(f64, f64, f64)],
     spoke_mask: &[(f64, f64, f64)],
     pre_void: Option<&[bool]>,
+    // The part of `pre_void` that is ANOTHER pour's claim (not this
+    // pour's own outline): spokes stay out of it. A spoke may still
+    // run past the pour's own outline, as it always has; cutting it
+    // there left a bias-pour pad with one spoke (mixer seed 123).
+    claim: Option<&[bool]>,
 ) -> Vec<Vec<(f64, f64)>> {
     // ONE VOID ENGINE: raster copper, trace copper components, punch
     // hole loops via the keyhole forest. See fill_copper_grid.
@@ -1995,6 +2003,9 @@ fn fracture_fill_spoked(
                         if in_rect {
                             continue;
                         }
+                        if claim.map_or(false, |pv| pv[r * cols + c]) {
+                            continue; // another pour's claim: see below
+                        }
                         copper[r * cols + c] = true;
                     }
                 }
@@ -2040,6 +2051,15 @@ fn fracture_fill_spoked(
                         px > rx0 && px < rx1 && py > ry0 && py < ry1
                     });
                     if in_rect {
+                        continue;
+                    }
+                    // Nor the strip another pour claims around its own
+                    // copper. The bar's tip was tested, its length was
+                    // not: a diagonal bar to a capacitor pad crossed
+                    // the corner of the bias pour's claim and shipped
+                    // 0.26 mm from that fill against the 0.3 mm rule
+                    // (mixer seed 7, KiCad zone-to-zone clearance).
+                    if claim.map_or(false, |pv| pv[r * cols + c]) {
                         continue;
                     }
                     copper[r * cols + c] = true;
@@ -2562,7 +2582,6 @@ fn kicad_starved_pads(
         }
         inside
     };
-    let in_fill = |pt: (f64, f64)| -> bool { polys.iter().any(|p| pip(pt, p)) };
     let mut out: Vec<(f64, f64)> = Vec::new();
     for comp in &board.components {
         let (co, sn) = (comp.theta.cos(), comp.theta.sin());
@@ -2614,10 +2633,15 @@ fn kicad_starved_pads(
             // Crossings per fill outline, counted on the exact rounded
             // rect (see `outline_crossings`).
             let mut spokes = 0usize;
-            for poly in polys {
+            // The fill pieces that reach this pad. Each piece of a
+            // region pour ships as a zone of its own, and KiCad asks
+            // whether a track lands in THE zone under test.
+            let mut contact: Vec<usize> = Vec::new();
+            for (pi, poly) in polys.iter().enumerate() {
                 let c = outline_crossings(poly, (gx, gy), (co, sn), ix, iy, cr);
                 if c >= 2 {
                     spokes += c / 2;
+                    contact.push(pi);
                 }
             }
             if spokes == 0 {
@@ -2640,11 +2664,38 @@ fn kicad_starved_pads(
                     if sg.layer != layer {
                         continue;
                     }
+                    // KiCad only asks the tracks CONNECTED to the pad
+                    // (GetConnectedTracks): copper that touches the pad
+                    // itself. A track that merely starts in the relief
+                    // gap is no spoke (measured, mixer seed 1: the second
+                    // leg of a dog-leg began 0.38mm from the centre of a
+                    // 0.5mm-tall pad, was counted here, and the pad
+                    // shipped with KiCad's "spoke count 2; actual 1").
+                    let to_local = |p: (f64, f64)| -> (f64, f64) {
+                        let (dx, dy) = (p.0 - gx, p.1 - gy);
+                        (dx * co + dy * sn, -dx * sn + dy * co)
+                    };
+                    let on_pad = |p: (f64, f64)| -> bool {
+                        let l = to_local(p);
+                        l.0.abs() <= hw + 1e-6 && l.1.abs() <= hh + 1e-6
+                    };
+                    // An end on the pad, or the pad's centre on the track.
+                    let touches = on_pad(sg.start)
+                        || on_pad(sg.end)
+                        || crate::geom::point_segment_dist((gx, gy), sg.start, sg.end)
+                            <= sg.width_mm / 2.0;
+                    if !touches {
+                        continue;
+                    }
                     let a_in = pip(sg.start, &contour);
                     let b_in = pip(sg.end, &contour);
-                    if (a_in && !b_in && in_fill(sg.end))
-                        || (b_in && !a_in && in_fill(sg.start))
-                    {
+                    // The far end must land in a piece that itself
+                    // reaches the pad: a track to ANOTHER piece of the
+                    // pour is no spoke of this one (mixer seed 123: one
+                    // fill finger from the right, a track to a piece
+                    // on the left, KiCad "spoke count 2; actual 1").
+                    let lands = |pt: (f64, f64)| contact.iter().any(|&pi| pip(pt, &polys[pi]));
+                    if (a_in && !b_in && lands(sg.end)) || (b_in && !a_in && lands(sg.start)) {
                         track_spokes += 1;
                     }
                 }
@@ -3073,6 +3124,7 @@ pub(crate) fn emission_fill_polys(
         claim_all
     };
     // PLACEMENT-AWARE own shape (mirror of the writer).
+    let foreign_claim = pre_void.clone();
     let pre_void: Option<Vec<bool>> = if net.plane_region_rects.is_empty() {
         pre_void
     } else {
@@ -3114,6 +3166,7 @@ pub(crate) fn emission_fill_polys(
             &spokes,
             &spoke_mask,
             pre_void.as_deref(),
+            foreign_claim.as_deref(),
         );
         let d_new = kicad_starved_pads(
             board,
