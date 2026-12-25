@@ -2579,7 +2579,7 @@ fn punch_interior_rings(poly: &mut Vec<(f64, f64)>, rings: Vec<RingKind>) {
 /// when every pad, via and track of the net that it touches (judged
 /// generously, so that doubt keeps the piece) already hangs together
 /// through tracks and vias alone; removing it changes no connection.
-fn drop_idle_pieces(
+pub(crate) fn drop_idle_pieces(
     board: &Board,
     net_id: NetId,
     layer: usize,

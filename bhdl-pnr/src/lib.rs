@@ -87,6 +87,14 @@ fn measured_noise_mv(result: &PnrResult) -> Option<f64> {
 fn trial_dominated(result: &PnrResult, best: &PnrResult, has_measured: bool) -> bool {
     let r_over = legalization::residual_pad_overlaps(&result.board);
     let b_over = legalization::residual_pad_overlaps(&best.board);
+    log::info!(
+        "trial compare (new against best): pad overlaps {r_over}/{b_over}, sinks {}/{}, pour defects {}/{}, drc {}/{}, detour p90 {:.3}/{:.3}, hpwl {:.1}/{:.1}",
+        result.metrics.connected_sinks, best.metrics.connected_sinks,
+        result.metrics.pour_defects, best.metrics.pour_defects,
+        result.drc_violations.len(), best.drc_violations.len(),
+        result.metrics.detour_p90, best.metrics.detour_p90,
+        result.metrics.hpwl_mm, best.metrics.hpwl_mm,
+    );
     if r_over != b_over {
         return r_over > b_over;
     }
@@ -6367,9 +6375,23 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     }
     probe_dangling_vias(&board, &final_routes, "pre-metrics");
     probe_seg_at(&board, &final_routes, "pre-metrics");
-    let pour_defects = pour_defect_count(&board, &final_routes) + pour_bridge_residual;
-    if pour_defects > 0 {
-        info!("pour defects (trial currency): {pour_defects}");
+    // The bridge residual is a count taken in the middle of the repair
+    // passes: later passes join what the bridge could not, and on the
+    // octo path most of what it could not bridge are pieces the writer
+    // leaves out anyway. There the final copper alone is judged (the
+    // count on it, and the connected sinks before it), or a clean
+    // layout loses to a worse one on a stale number (mixer seed 7: 27
+    // vias against 50, both clean at the oracle).
+    let final_defects = pour_defect_count(&board, &final_routes);
+    let pour_defects = if routing::octo::enabled() {
+        final_defects
+    } else {
+        final_defects + pour_bridge_residual
+    };
+    if pour_defects > 0 || pour_bridge_residual > 0 {
+        info!(
+            "pour defects (trial currency): {pour_defects} ({final_defects} on final copper, {pour_bridge_residual} bridge residual)"
+        );
     }
 
     let (detour_p50, detour_p90, detour_nets) = detour_stats(&board, &final_routes);
@@ -6519,7 +6541,23 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
         // machinery do what no local rung could: prefer a routing
         // whose pour never fractured in the first place.
         if let Some(polys) = output::kicad::emission_fill_polys(board, final_routes, ni) {
-            defects += pour_severed_fragments(board, final_routes, ni, &polys).len();
+            // Judge the fill that ships: on the octo path the writer
+            // leaves out pieces whose pads already hang together by
+            // tracks, so they are no defect (mixer seed 7: the layout
+            // with 27 vias lost to one with 50 on four such pieces,
+            // both clean at the oracle).
+            let polys = if routing::octo::enabled()
+                && std::env::var("BHDL_PNR_KEEP_IDLE_FILL").is_err()
+            {
+                output::kicad::drop_idle_pieces(board, net.id, pl, polys, final_routes.get(ni))
+            } else {
+                polys
+            };
+            let severed = pour_severed_fragments(board, final_routes, ni, &polys).len();
+            if severed > 0 {
+                log::info!("pour defects: '{}' {severed} severed fill piece(s)", net.name);
+            }
+            defects += severed;
             // (d) DANGLING TRACK ENDS on the pour net — the oracle's
             // track_dangling. The fill is already in hand here, so
             // this is the one place the test is affordable inside the
@@ -6597,6 +6635,7 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
                     if sg.layer == pl && inside(e.0, e.1) {
                         continue;
                     }
+                    log::info!("pour defects: '{}' free track end at ({:.2},{:.2})", net.name, e.0, e.1);
                     defects += 1;
                 }
             }
@@ -6605,13 +6644,20 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
         // after all stitching (a routed bridge merges labels because
         // the raster is rebuilt from the final routes).
         if let Some(raster) = output::kicad::pour_raster(board, final_routes, ni) {
-            if raster.n_labels > 1 {
+            // On the octo path fill areas are joined by tracks and vias
+            // on the other face as a matter of course, which this raster
+            // of one face cannot see; the severed-piece test above, on
+            // the fill that ships, is the judge there.
+            if raster.n_labels > 1 && !routing::octo::enabled() {
                 let anchors = output::kicad::plane_anchor_points(board, final_routes, ni);
                 let labels: std::collections::BTreeSet<u32> = anchors
                     .iter()
                     .map(|&(ax, ay)| raster.label_at(ax, ay))
                     .filter(|&l| l != 0)
                     .collect();
+                if labels.len() > 1 {
+                    log::info!("pour defects: '{}' anchors on {} separate fill areas", net.name, labels.len());
+                }
                 defects += labels.len().saturating_sub(1);
             }
             // (c) DANGLING drops: a via whose pour-layer end lands in
@@ -6628,6 +6674,7 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
                             || (v.x - sg.end.0).hypot(v.y - sg.end.1) < 0.01)
                 });
                 if !tracked {
+                    log::info!("pour defects: '{}' via at ({:.2},{:.2}) ends in a gap of the fill", net.name, v.x, v.y);
                     defects += 1;
                 }
             }
@@ -6680,6 +6727,7 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
                 }
             });
             if !has_live_drop {
+                log::info!("pour defects: '{}' far-side pad at ({px:.2},{py:.2}) has no drop", net.name);
                 defects += 1;
             }
         }
@@ -10768,8 +10816,31 @@ fn pour_unserved_pad_route(board: &Board, final_routes: &mut Vec<Route>) -> usiz
                             final_routes,
                             Some(net_id),
                         );
+                        // Fill vertices crowd along curves, so the six
+                        // nearest are one spot seen six times; when a
+                        // track walls that spot off, every try fails
+                        // the same way (mixer seed 7: an op-amp input
+                        // 1 mm from the fill across a supply track,
+                        // free board on its other side). On the octo
+                        // path the tries are spread: each at least
+                        // 2 mm from the ones before it.
+                        if routing::octo::enabled() {
+                            let mut spread: Vec<((f64, f64), usize, f64)> = Vec::new();
+                            for &v in &verts {
+                                if v.2 > 20.0 || spread.len() >= 10 {
+                                    break;
+                                }
+                                if spread.iter().all(|s| {
+                                    s.1 != v.1 || (s.0 .0 - v.0 .0).hypot(s.0 .1 - v.0 .1) >= 2.0
+                                }) {
+                                    spread.push(v);
+                                }
+                            }
+                            verts = spread;
+                        }
+                        let tries = if routing::octo::enabled() { 10 } else { 6 };
                         let mut ml_done = false;
-                        for &(dst, dst_layer, d) in verts.iter().take(6) {
+                        for &(dst, dst_layer, d) in verts.iter().take(tries) {
                             if d > 20.0 {
                                 break;
                             }

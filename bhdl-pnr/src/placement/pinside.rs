@@ -14,7 +14,7 @@
 //! pin of its net. The best legal position is taken when it is better than
 //! the present one. Nothing else moves, so the placement stays legal.
 
-use super::detailed::is_legal;
+use super::detailed::is_legal as seat_legal;
 use crate::det::HashMap;
 use crate::types::{Board, ComponentId, NetId};
 
@@ -279,7 +279,17 @@ pub fn place(board: &mut Board, movable: &[bool]) -> usize {
                 let c = &board.components[k];
                 (c.x, c.y, c.theta)
             };
-            let base = score(x0, y0, t0) + CROSS_MM * crossings(x0, y0, t0) as f64;
+            // A seat that crowds a drilled pin against a surface pad costs
+            // as much as a few millimetres of connection: taken only when
+            // nothing roomier is about as good.
+            let crowd = |b: &Board| if iron_room(b, k, &[]) { 0.0 } else { IRON_COST_MM };
+            // A part left on an illegal seat (the legalizer's last resort
+            // can leave bodies touching) takes the best legal one.
+            let base = if is_legal(board, k) {
+                score(x0, y0, t0) + CROSS_MM * crossings(x0, y0, t0) as f64 + crowd(board)
+            } else {
+                f64::INFINITY
+            };
             let mut best: Option<(f64, f64, f64, f64)> = None;
             let steps = (REACH_MM / STEP_MM).round() as i64;
             let half_pi = std::f64::consts::FRAC_PI_2;
@@ -306,7 +316,12 @@ pub fn place(board: &mut Board, movable: &[bool]) -> usize {
                             c.y = y;
                             c.theta = theta;
                             if is_legal(board, k) {
-                                best = Some((s, x, y, theta));
+                                let s = s + crowd(board);
+                                if s <= base - MIN_GAIN_MM
+                                    && best.map_or(true, |b| s < b.0 - 1e-9)
+                                {
+                                    best = Some((s, x, y, theta));
+                                }
                             }
                         }
                     }
@@ -333,6 +348,136 @@ pub fn place(board: &mut Board, movable: &[bool]) -> usize {
         }
     }
     moves
+}
+
+/// A seat is legal when the detailed placer's test passes and the
+/// part's pads do not reach into the pad box of another part on its
+/// face: trial selection counts such a pair as an illegal placement
+/// and ranks the whole layout below every one without (mixer seed 7:
+/// a layout with 27 vias lost to one with 45 on four such pairs made
+/// here).
+fn is_legal(board: &Board, k: usize) -> bool {
+    if !seat_legal(board, k) {
+        return false;
+    }
+    let pad_clear = board.config.min_spacing_mm;
+    let (ax0, ay0, ax1, ay1) = crate::legalization::pad_bbox(board, k);
+    (0..board.components.len()).all(|j| {
+        if j == k || !board.components[k].shares_surface(&board.components[j]) {
+            return true;
+        }
+        let (bx0, by0, bx1, by1) = crate::legalization::pad_bbox(board, j);
+        ax0 >= bx1 + pad_clear
+            || bx0 >= ax1 + pad_clear
+            || ay0 >= by1 + pad_clear
+            || by0 >= ay1 + pad_clear
+    })
+}
+
+/// Room kept between a surface pad of a chip and a drilled pad of another
+/// part when the chip is seated, mm, edge to edge. A through-hole part
+/// stands tall beside the chip and its pin is soldered by hand; at the
+/// courtyard minimum the chip's pins are hard to reach (mixer: a
+/// capacitor's pin 0.75 mm from the end of an op-amp pad).
+const HUB_IRON_MM: f64 = 1.5;
+/// What a small part's seat inside that room costs, in mm of connection.
+const IRON_COST_MM: f64 = 3.0;
+
+fn iron_room(board: &Board, k: usize, skip: &[bool]) -> bool {
+    let pads = |ci: usize, drilled: bool| -> Vec<(f64, f64, f64)> {
+        let c = &board.components[ci];
+        let (co, sn) = (c.theta.cos(), c.theta.sin());
+        c.pins
+            .iter()
+            .filter(|p| !p.unplaced)
+            .filter_map(|p| {
+                let pad = p.pad.as_ref()?;
+                if pad.drill_mm.is_some() != drilled {
+                    return None;
+                }
+                // A circle that holds the pad: generous for a long pad's
+                // sides, exact for its ends and for round pads.
+                Some((c.x + p.dx * co - p.dy * sn, c.y + p.dx * sn + p.dy * co, pad.width_mm.max(pad.height_mm) / 2.0))
+            })
+            .collect()
+    };
+    // Both ways round: this part's surface pads against the others'
+    // drilled pads, and its drilled pads against their surface pads.
+    let (flat, drilled) = (pads(k, false), pads(k, true));
+    if flat.is_empty() && drilled.is_empty() {
+        return true;
+    }
+    for ci in 0..board.components.len() {
+        if ci == k || skip.get(ci).copied().unwrap_or(false) {
+            continue;
+        }
+        let c = &board.components[ci];
+        if (c.x - board.components[k].x).hypot(c.y - board.components[k].y) > 40.0 {
+            continue;
+        }
+        for (mine, theirs) in [(&flat, pads(ci, true)), (&drilled, pads(ci, false))] {
+            if mine.is_empty() {
+                continue;
+            }
+            for (tx, ty, tr) in theirs {
+                if mine.iter().any(|&(x, y, r)| (x - tx).hypot(y - ty) < r + tr + HUB_IRON_MM) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// How far a part that is already well placed may step aside for its small parts, mm.
+const HUB_LOCAL_MM: f64 = 6.0;
+/// How many of the best-reach spots are tried out with the small parts seated.
+const HUB_SHORTLIST: usize = 12;
+
+/// Length of the straight connections (a spanning tree per net) of the
+/// given nets, plus `CROSS_MM` for each crossing between two of them.
+fn local_cost(board: &Board, nets: &[usize], idx_of: &HashMap<ComponentId, usize>) -> f64 {
+    let mut edges: Vec<(usize, (f64, f64), (f64, f64))> = Vec::new();
+    let mut total = 0.0;
+    for &ni in nets {
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        for &(cid, pid) in &board.nets[ni].pins {
+            let Some(&ci) = idx_of.get(&cid) else { continue };
+            let c = &board.components[ci];
+            let Some(p) = c.pins.iter().find(|p| p.pin_id == pid && !p.unplaced) else { continue };
+            let (co, sn) = (c.theta.cos(), c.theta.sin());
+            pts.push((c.x + p.dx * co - p.dy * sn, c.y + p.dx * sn + p.dy * co));
+        }
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut in_tree = vec![false; pts.len()];
+        let mut dist: Vec<(f64, usize)> = pts.iter().map(|p| ((p.0 - pts[0].0).hypot(p.1 - pts[0].1), 0)).collect();
+        in_tree[0] = true;
+        for _ in 1..pts.len() {
+            let Some(j) = (0..pts.len()).filter(|&j| !in_tree[j]).min_by(|&a, &b| dist[a].0.total_cmp(&dist[b].0)) else { break };
+            in_tree[j] = true;
+            total += dist[j].0;
+            edges.push((ni, pts[dist[j].1], pts[j]));
+            for q in 0..pts.len() {
+                let d = (pts[q].0 - pts[j].0).hypot(pts[q].1 - pts[j].1);
+                if !in_tree[q] && d < dist[q].0 {
+                    dist[q] = (d, j);
+                }
+            }
+        }
+    }
+    let side = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    for i in 0..edges.len() {
+        for j in i + 1..edges.len() {
+            let (n1, a, b) = edges[i];
+            let (n2, c, d) = edges[j];
+            if n1 != n2 && side(a, b, c) * side(a, b, d) < -1e-9 && side(c, d, a) * side(c, d, b) < -1e-9 {
+                total += CROSS_MM;
+            }
+        }
+    }
+    total
 }
 
 /// Spacing of the positions tried for a hub, mm.
@@ -475,8 +620,13 @@ pub fn place_hubs(board: &mut Board, movable: &[bool]) -> usize {
             let c = &board.components[k];
             (c.x, c.y, c.theta)
         };
-        let base = score(x0, y0, t0);
+        let base = if is_legal(board, k) { score(x0, y0, t0) } else { f64::INFINITY };
         let mut best: Option<(f64, f64, f64, f64)> = None;
+        let mut cands: Vec<(f64, f64, f64, f64)> = Vec::new();
+        // Spots close by with about the same reach: the part stays in its
+        // neighbourhood, but another turn or a step aside may let its
+        // small parts sit on the right sides.
+        let mut near: Vec<(f64, f64, f64, f64)> = Vec::new();
         let half_pi = std::f64::consts::FRAC_PI_2;
         let (nx, ny) = ((bw / HUB_STEP_MM) as i64, (bh / HUB_STEP_MM) as i64);
         for iy in 0..=ny {
@@ -485,18 +635,103 @@ pub fn place_hubs(board: &mut Board, movable: &[bool]) -> usize {
                 for q in 0..4 {
                     let theta = q as f64 * half_pi;
                     let s = score(x, y, theta);
-                    if s > base - HUB_MIN_GAIN_MM || s > base * HUB_MAX_RATIO || best.map_or(false, |b| s >= b.0 - 1e-9) {
+                    if s > base - HUB_MIN_GAIN_MM || s > base * HUB_MAX_RATIO {
+                        if (x - x0).hypot(y - y0) <= HUB_LOCAL_MM
+                            && s <= base + HUB_MIN_GAIN_MM
+                            && !(near.len() >= HUB_SHORTLIST && near.last().map_or(false, |b| s >= b.0 - 1e-9))
+                        {
+                            let c = &mut board.components[k];
+                            c.x = x;
+                            c.y = y;
+                            c.theta = theta;
+                            if is_legal(board, k) && iron_room(board, k, &small) {
+                                let at = near.partition_point(|b| b.0 <= s);
+                                near.insert(at, (s, x, y, theta));
+                                near.truncate(HUB_SHORTLIST);
+                            }
+                        }
+                        continue;
+                    }
+                    // Worth a legality test only if it could make the short list.
+                    if cands.len() >= HUB_SHORTLIST && cands.last().map_or(false, |b| s >= b.0 - 1e-9) {
                         continue;
                     }
                     let c = &mut board.components[k];
                     c.x = x;
                     c.y = y;
                     c.theta = theta;
-                    if is_legal(board, k) {
-                        best = Some((s, x, y, theta));
+                    if is_legal(board, k) && iron_room(board, k, &small) {
+                        let at = cands.partition_point(|b| b.0 <= s);
+                        cands.insert(at, (s, x, y, theta));
+                        cands.truncate(HUB_SHORTLIST);
+                        if best.map_or(true, |b| s < b.0 - 1e-9) {
+                            best = Some((s, x, y, theta));
+                        }
                     }
                 }
             }
+        }
+        // The reach says where the part belongs; which of the good spots
+        // and which turn is decided by its small parts. Seat them around
+        // each short-listed spot and keep the one whose connections come
+        // out shortest and least crossed (mixer master op-amp: at the
+        // spot with the best reach its resistors ended on the wrong
+        // sides and the tracks wrapped round them).
+        // Without a far better spot the part stays in its neighbourhood,
+        // and the present seat competes with the ones around it.
+        let stay = cands.is_empty();
+        if stay {
+            cands = near;
+            cands.push((base, x0, y0, t0));
+        }
+        if cands.len() > 1 {
+            let hub_id = board.components[k].id;
+            let mut local: Vec<usize> = Vec::new();
+            for (ni, net) in board.nets.iter().enumerate() {
+                if net.pins.len() > RAIL_PINS {
+                    continue;
+                }
+                let touches = net.pins.iter().any(|&(cid, _)| {
+                    cid == hub_id
+                        || idx_of.get(&cid).map_or(false, |&ci| {
+                            small[ci]
+                                && board.components[ci].pins.iter().any(|p| {
+                                    p.net.and_then(|id| net_idx.get(&id)).map_or(false, |&nj| {
+                                        board.nets[nj].pins.len() <= RAIL_PINS
+                                            && board.nets[nj].pins.iter().any(|&(c2, _)| c2 == hub_id)
+                                    })
+                                })
+                        })
+                });
+                if touches {
+                    local.push(ni);
+                }
+            }
+            let mut pick: Option<(f64, (f64, f64, f64, f64))> = None;
+            for &cand in &cands {
+                let mut trial = board.clone();
+                {
+                    let c = &mut trial.components[k];
+                    c.x = cand.1;
+                    c.y = cand.2;
+                    c.theta = cand.3;
+                }
+                place(&mut trial, movable);
+                let cost = local_cost(&trial, &local, &idx_of);
+                log::debug!(
+                    "hub '{}' at ({:.1},{:.1}) turn {:.0}: reach {:.1} mm, with small parts {:.1} mm",
+                    board.components[k].refdes, cand.1, cand.2, cand.3.to_degrees(), cand.0, cost
+                );
+                if pick.map_or(true, |p| cost < p.0 - 1e-9) {
+                    pick = Some((cost, cand));
+                }
+            }
+            if let Some((_, cand)) = pick {
+                let same = (cand.1 - x0).abs() < 1e-9 && (cand.2 - y0).abs() < 1e-9 && (cand.3 - t0).abs() < 1e-9;
+                best = if same { None } else { Some(cand) };
+            }
+        } else if stay {
+            best = None;
         }
         let c = &mut board.components[k];
         match best {
