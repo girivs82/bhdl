@@ -9345,11 +9345,15 @@ fn final_tidy(board: &Board, final_routes: &mut [Route]) {
     if !routing::octo::enabled() || std::env::var("BHDL_PNR_NO_FINAL_TIDY").is_ok() {
         return;
     }
+    // Ground, bias and supply tracks on a pour net are drawn by the same
+    // hand and repaired by the same passes; they need the same clean-up
+    // (mixer seed 7: 31 short stair corners to 9, 816 segments to 568).
+    let pour_too = std::env::var("BHDL_PNR_TIDY_SKIP_POUR").is_err();
     let eligible: Vec<bool> = board
         .nets
         .iter()
         .enumerate()
-        .map(|(i, n)| n.plane_layer.is_none() && !final_routes[i].segments.is_empty())
+        .map(|(i, n)| (pour_too || n.plane_layer.is_none()) && !final_routes[i].segments.is_empty())
         .collect();
     match routing::octo::tidy_board(board, final_routes, &eligible) {
         Ok(redrawn) => {

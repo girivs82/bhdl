@@ -135,6 +135,8 @@ pub struct Router<'a> {
     near_pad: Vec<Vec<u32>>,
     occ_track: Vec<Vec<u16>>,
     occ_via: Vec<Vec<u16>>,
+    /// Routed vias whose extra room (`pad_halo`) a track centred here would enter, per class.
+    via_halo: Vec<Vec<u16>>,
     hist: Vec<Vec<u16>>,
     pour_at: Vec<Vec<u16>>,
     sim: PourSim,
@@ -226,6 +228,7 @@ impl<'a> Router<'a> {
             near_pad: vec![vec![0; cells]; nrc * nl],
             occ_track: vec![vec![0; cells]; nrc * nl],
             occ_via: vec![vec![0; cells]; nrc],
+            via_halo: vec![vec![0; cells]; nrc],
             hist: vec![vec![0; cells]; nl],
             pour_at: vec![vec![0; cells]; nl],
             sim,
@@ -585,6 +588,15 @@ impl<'a> Router<'a> {
             for &v in &vias {
                 self.raster(rc, true, v, v, r_via, sign);
             }
+            // The room a person leaves beside a via, as beside a pad.
+            let halo = mm(self.params.pad_halo);
+            if halo > 0 && !vias.is_empty() {
+                self.mark_epoch += 1;
+                let r = other.half_w + me.via_r + clr + other.margin + halo;
+                for &v in &vias {
+                    self.raster(nrc + rc, true, v, v, r, sign);
+                }
+            }
         }
     }
 
@@ -603,7 +615,14 @@ impl<'a> Router<'a> {
                 }
                 if pt_seg_dist(self.pt(x, y), a, b) <= r as f64 {
                     self.mark[c] = epoch;
-                    let m = if via_map { &mut self.occ_via[map][c] } else { &mut self.occ_track[map][c] };
+                    let nrc = self.occ_via.len();
+                    let m = if !via_map {
+                        &mut self.occ_track[map][c]
+                    } else if map >= nrc {
+                        &mut self.via_halo[map - nrc][c]
+                    } else {
+                        &mut self.occ_via[map][c]
+                    };
                     *m = (*m as i32 + sign).max(0) as u16;
                 }
             }
@@ -752,7 +771,7 @@ impl<'a> Router<'a> {
                 if d != 8 && nd != d {
                     cost += bend_cost;
                 }
-                if halo_pct > 0 && self.hugs_pad(rc, l, nx, ny, net) {
+                if halo_pct > 0 && (self.via_halo[rc][ncell] > 0 || self.hugs_pad(rc, l, nx, ny, net)) {
                     cost += base * halo_pct / 100;
                 }
                 let ng = gc.saturating_add(cost);

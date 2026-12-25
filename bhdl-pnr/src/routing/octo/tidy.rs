@@ -137,11 +137,11 @@ impl Tidy {
         })
     }
 
-    /// Does this stretch keep the extra room from every pad of another net?
+    /// Does this stretch keep the extra room from every pad and via of another net?
     fn roomy(&self, w: &Wire, pts: &[Pt]) -> bool {
         pts.windows(2).all(|s| {
             let probe = index::probe(Shape::capsule(s[0], s[1], w.width / 2), w.net, 1 << w.layer, Kind::Track, w.clr + self.pad_halo);
-            self.ix.conflict(&probe, 0, |_, it| it.kind != Kind::Pad).is_none()
+            self.ix.conflict(&probe, 0, |_, it| it.kind != Kind::Pad && it.kind != Kind::Via).is_none()
         })
     }
 

@@ -27,6 +27,8 @@ const STEP_MM: f64 = 0.5;
 const RAIL_PINS: usize = 8;
 /// Weight of a rail pad's distance against a signal pad's.
 const RAIL_WEIGHT: f64 = 0.25;
+/// How many small free parts in a row a chip's signal is followed through.
+const HUB_HOPS: usize = 4;
 /// What one crossing of two nets' straight connections costs, in mm of
 /// pad distance. Two nets that cross need a layer change somewhere; a
 /// person turns or shifts the part until they do not.
@@ -382,37 +384,75 @@ pub fn place_hubs(board: &mut Board, movable: &[bool]) -> usize {
             let (co, sn) = (c.theta.cos(), c.theta.sin());
             Some((c.x + op.dx * co - op.dy * sn, c.y + op.dx * sn + op.dy * co))
         };
-        let mut pins: Vec<(f64, f64, Vec<(f64, f64)>)> = Vec::new();
+        let mut pins: Vec<(f64, f64, f64, Vec<(f64, f64)>)> = Vec::new();
         for pin in board.components[k].pins.iter().filter(|p| !p.unplaced) {
             let Some(&ni) = pin.net.and_then(|id| net_idx.get(&id)) else { continue };
             let net = &board.nets[ni];
             let rail = net.pins.len() > RAIL_PINS;
             let mut targets: Vec<(f64, f64)> = Vec::new();
-            for &(cid, pid) in &net.pins {
-                let Some(&ci) = idx_of.get(&cid) else { continue };
-                if ci == k {
-                    continue;
+            if rail {
+                for &(cid, pid) in &net.pins {
+                    let Some(&ci) = idx_of.get(&cid) else { continue };
+                    if ci != k && !small[ci] {
+                        targets.extend(pin_pos(ci, pid));
+                    }
                 }
-                if !small[ci] {
-                    targets.extend(pin_pos(ci, pid));
-                } else if !rail {
-                    // Look through the small part to what its other pad leads to.
-                    for other in board.components[ci].pins.iter().filter(|p| !p.unplaced && p.pin_id != pid) {
-                        let Some(&nj) = other.net.and_then(|id| net_idx.get(&id)) else { continue };
-                        if nj == ni || board.nets[nj].pins.len() > RAIL_PINS {
-                            continue;
-                        }
-                        for &(c2, p2) in &board.nets[nj].pins {
-                            let Some(&cj) = idx_of.get(&c2) else { continue };
-                            if cj != k && cj != ci && !small[cj] {
-                                targets.extend(pin_pos(cj, p2));
+            } else {
+                // Follow the signal through small free parts (they will
+                // follow this part, so they anchor nothing) to the pins
+                // of parts that stay: an output that reaches its jack
+                // through a resistor and a capacitor leads to the jack.
+                let mut seen_nets: Vec<usize> = vec![ni];
+                let mut frontier: Vec<usize> = vec![ni];
+                for _hop in 0..HUB_HOPS {
+                    let mut next: Vec<usize> = Vec::new();
+                    for &nj in &frontier {
+                        for &(cid, pid) in &board.nets[nj].pins {
+                            let Some(&ci) = idx_of.get(&cid) else { continue };
+                            if ci == k {
+                                continue;
+                            }
+                            if !small[ci] {
+                                targets.extend(pin_pos(ci, pid));
+                                continue;
+                            }
+                            for other in board.components[ci].pins.iter().filter(|p| !p.unplaced && p.pin_id != pid) {
+                                let Some(&nn) = other.net.and_then(|id| net_idx.get(&id)) else { continue };
+                                if board.nets[nn].pins.len() > RAIL_PINS || seen_nets.contains(&nn) {
+                                    continue;
+                                }
+                                // A net that comes back to this part is
+                                // its own feedback loop, judged on its
+                                // own pin; it leads nowhere new.
+                                let hub_id = board.components[k].id;
+                                if board.nets[nn].pins.iter().any(|&(c2, _)| c2 == hub_id) {
+                                    continue;
+                                }
+                                seen_nets.push(nn);
+                                next.push(nn);
                             }
                         }
                     }
+                    if !targets.is_empty() || next.is_empty() {
+                        break;
+                    }
+                    frontier = next;
                 }
             }
+            log::debug!(
+                "hub '{}' pin on '{}' (rail {rail}): {} target(s) {:?}",
+                board.components[k].refdes,
+                net.name,
+                targets.len(),
+                targets.iter().take(6).map(|t| (t.0.round(), t.1.round())).collect::<Vec<_>>()
+            );
             if !targets.is_empty() {
-                pins.push((pin.dx, pin.dy, targets));
+                // A rail pin finds a target beside every chip on the
+                // board, so it says little about where this part
+                // belongs; its signal pins say it (mixer seed 123: the
+                // master op-amp went to the far side from its jack,
+                // 46 mm of reach against 50, on rail pins alone).
+                pins.push((pin.dx, pin.dy, if rail { RAIL_WEIGHT } else { 1.0 }, targets));
             }
         }
         // Judged on too few of its pins, a part would be moved blind.
@@ -422,9 +462,9 @@ pub fn place_hubs(board: &mut Board, movable: &[bool]) -> usize {
         let score = |x: f64, y: f64, theta: f64| -> f64 {
             let (co, sn) = (theta.cos(), theta.sin());
             pins.iter()
-                .map(|(dx, dy, targets)| {
+                .map(|(dx, dy, w, targets)| {
                     let (px, py) = (x + dx * co - dy * sn, y + dx * sn + dy * co);
-                    targets
+                    w * targets
                         .iter()
                         .map(|&(tx, ty)| (tx - px).hypot(ty - py))
                         .fold(f64::INFINITY, f64::min)
