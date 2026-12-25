@@ -479,8 +479,10 @@ pub fn export_kicad_pcb_with_fills(
             // outline and a patch of copper for the eye to trip over
             // (mixer: a 3 mm square beside every op-amp, holding one
             // via and the pad its own track already reaches).
-            let polys = if net.plane_region.is_some()
-                && crate::routing::octo::enabled()
+            // The same holds for an island of a whole-layer pour cut off
+            // around a single drilled pad: KiCad reports its spokes as
+            // "connected to isolated island" (mixer seed 7, C4).
+            let polys = if crate::routing::octo::enabled()
                 && std::env::var("BHDL_PNR_KEEP_IDLE_FILL").is_err()
             {
                 drop_idle_pieces(board, net.id, plane_layer, polys, routes.get(ni))
@@ -719,6 +721,15 @@ pub fn export_kicad_pcb_with_fills(
                                 None,
                                 None,
                             ),
+                        };
+                        // An island of this face's fill that joins
+                        // nothing new (see `drop_idle_pieces`).
+                        let polys2 = if crate::routing::octo::enabled()
+                            && std::env::var("BHDL_PNR_KEEP_IDLE_FILL").is_err()
+                        {
+                            drop_idle_pieces(board, net.id, other, polys2, routes.get(ni))
+                        } else {
+                            polys2
                         };
                         if !polys2.is_empty() {
                             for d in kicad_starved_pads(

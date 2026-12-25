@@ -83,6 +83,9 @@ pub fn route_board(board: &Board, existing: &[Route], wanted: &[bool]) -> Result
     if let Some(v) = env_f64("BHDL_PNR_OCTO_PAD_HALO") {
         params.pad_halo = v;
     }
+    if let Some(v) = env_f64("BHDL_PNR_OCTO_PAD_HALO_COST") {
+        params.pad_halo_cost = v;
+    }
     if let Some(v) = env_f64("BHDL_PNR_OCTO_VIA_COST") {
         params.via_cost = v;
     }
