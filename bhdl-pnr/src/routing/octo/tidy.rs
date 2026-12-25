@@ -284,7 +284,13 @@ impl Tidy {
             }
             let (a, b, c, d) = (w.pts[i - 1], w.pts[i], w.pts[i + 1], w.pts[i + 2]);
             let old = [a, b, c, d];
-            let have = self.room(&w, &old);
+            // Judged on the run that slides. Two tracks side by side
+            // round a corner are tight on every run at once, so a
+            // measure over all three runs never improved and neither
+            // track moved (mixer seed 7: ground pressed on a capacitor
+            // pad under the mix bus, open board above both).
+            let have = self.room(&w, &[b, c]);
+            let (side_ab, side_cd) = (self.room(&w, &[a, b]), self.room(&w, &[c, d]));
             let mut best: Option<(Nm, i64, [Pt; 4])> = None;
             if have < self.pad_halo {
                 let unit = |p: Pt, q: Pt| Pt::new((q.x - p.x).signum(), (q.y - p.y).signum());
@@ -318,7 +324,10 @@ impl Tidy {
                             if path_len(&cand) > old_len + SPREAD_MAX_EXTRA as f64 || !self.legal(&w, &cand) {
                                 continue;
                             }
-                            let got = self.room(&w, &cand);
+                            let got = self.room(&w, &[b2, c2]);
+                            if self.room(&w, &[a, b2]) < side_ab || self.room(&w, &[c2, d]) < side_cd {
+                                continue;
+                            }
                             if got > have && best.map_or(true, |(g, bk, _)| got > g || (got == g && k.abs() < bk.abs())) {
                                 best = Some((got, k, cand));
                             }

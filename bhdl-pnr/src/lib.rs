@@ -9416,6 +9416,204 @@ fn final_tidy(board: &Board, final_routes: &mut [Route]) {
         }
         Err(e) => log::warn!("final tidy: board could not be read back ({e}); tracks left as drawn"),
     }
+    drop_track_loops(board, final_routes);
+}
+
+/// A signal net is a tree: a closed ring of track adds nothing and
+/// reads as a knot (mixer seed 7: a 0.7 mm diamond and a 2 x 0.5 mm box
+/// on one channel output, left where repairs re-joined a net that was
+/// already joined). Per net: keep the shortest tree over
+/// the track joints (vias and pads join for free), drop the rest, then
+/// trim ends left hanging in the open. A net is put back as it was if
+/// any pad would lose its connection.
+fn drop_track_loops(board: &Board, final_routes: &mut [Route]) {
+    const Q: f64 = 1e-3; // joints within a micron are one joint
+    let key = |layer: usize, p: (f64, f64)| -> (usize, i64, i64) {
+        (layer, (p.0 / Q).round() as i64, (p.1 / Q).round() as i64)
+    };
+    let last = board.layer_stack.layers.len().saturating_sub(1);
+    let mut sinks_before: Option<usize> = None;
+    for ni in 0..board.nets.len() {
+        let net = &board.nets[ni];
+        if final_routes[ni].segments.len() < 3 {
+            continue;
+        }
+        let route = &final_routes[ni];
+        let mut ids: std::collections::BTreeMap<(usize, i64, i64), usize> = Default::default();
+        let mut node = |k: (usize, i64, i64)| -> usize {
+            let n = ids.len();
+            *ids.entry(k).or_insert(n)
+        };
+        let ends: Vec<(usize, usize)> = route
+            .segments
+            .iter()
+            .map(|sg| (node(key(sg.layer, sg.start)), node(key(sg.layer, sg.end))))
+            .collect();
+        let n_nodes = ends.iter().map(|&(a, b)| a.max(b) + 1).max().unwrap_or(0);
+        let mut parent: Vec<usize> = (0..n_nodes).collect();
+        fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        // Where each joint sits, to test it against vias, pads and spans.
+        let mut at: Vec<(usize, (f64, f64))> = vec![(0, (0.0, 0.0)); n_nodes];
+        for (si, sg) in route.segments.iter().enumerate() {
+            at[ends[si].0] = (sg.layer, sg.start);
+            at[ends[si].1] = (sg.layer, sg.end);
+        }
+        // Anchors: joints on a pad or a via (they join for free and may
+        // not be trimmed), and joints resting on the span of another
+        // track of the net (a tee the joint table does not see).
+        let mut anchor = vec![false; n_nodes];
+        let via_r = board.layer_stack.via.pad_mm / 2.0;
+        for v in &route.vias {
+            let mut first: Option<usize> = None;
+            for k in 0..n_nodes {
+                let dv = (at[k].1 .0 - v.x).hypot(at[k].1 .1 - v.y);
+                if dv <= via_r {
+                    anchor[k] = true;
+                }
+                // Joined only at the via's centre, as the connection
+                // count reads it.
+                if dv < 0.02 {
+                    match first {
+                        None => first = Some(k),
+                        Some(f) => {
+                            let (a, b) = (find(&mut parent, f), find(&mut parent, k));
+                            parent[a] = b;
+                        }
+                    }
+                }
+            }
+        }
+        for comp in &board.components {
+            let (co, sn) = (comp.theta.cos(), comp.theta.sin());
+            let quarter = ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2);
+            let face = match comp.side {
+                BoardSide::Top => 0usize,
+                BoardSide::Bottom => last,
+            };
+            for p in comp.pins.iter().filter(|p| !p.unplaced && p.net == Some(net.id)) {
+                let (gx, gy) = (comp.x + p.dx * co - p.dy * sn, comp.y + p.dx * sn + p.dy * co);
+                let (pw, ph) = p.pad.as_ref().map(|pd| (pd.width_mm, pd.height_mm)).unwrap_or((0.5, 0.5));
+                let (hx, hy) = if quarter == 1 { (ph / 2.0, pw / 2.0) } else { (pw / 2.0, ph / 2.0) };
+                let tht = p.pad.as_ref().map_or(false, |pd| pd.drill_mm.is_some());
+                for k in 0..n_nodes {
+                    // Generous by half a track: an end that only laps
+                    // the pad's edge is on the pad.
+                    if (tht || at[k].0 == face)
+                        && (at[k].1 .0 - gx).abs() <= hx + 0.1
+                        && (at[k].1 .1 - gy).abs() <= hy + 0.1
+                    {
+                        // An anchor, not a join: two tracks that meet
+                        // only on a pad are both kept.
+                        anchor[k] = true;
+                    }
+                }
+            }
+        }
+        // A track that carries such a tee is never trimmed either.
+        let mut host = vec![false; route.segments.len()];
+        for k in 0..n_nodes {
+            for (si, sg) in route.segments.iter().enumerate() {
+                if sg.layer == at[k].0
+                    && ends[si].0 != k
+                    && ends[si].1 != k
+                    && geom::point_segment_dist(at[k].1, sg.start, sg.end) <= sg.width_mm / 2.0
+                {
+                    anchor[k] = true;
+                    host[si] = true;
+                }
+            }
+        }
+        // Shortest tree: tracks in order of length; one that closes a
+        // ring is left out.
+        let len = |si: usize| {
+            let sg = &route.segments[si];
+            (sg.start.0 - sg.end.0).hypot(sg.start.1 - sg.end.1)
+        };
+        let mut order: Vec<usize> = (0..route.segments.len()).collect();
+        order.sort_by(|&a, &b| len(a).partial_cmp(&len(b)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        let mut keep = vec![true; route.segments.len()];
+        let mut dropped = 0usize;
+        for &si in &order {
+            let (a, b) = (find(&mut parent, ends[si].0), find(&mut parent, ends[si].1));
+            if a == b {
+                keep[si] = false;
+                dropped += 1;
+            } else {
+                parent[a] = b;
+            }
+        }
+        if dropped == 0 {
+            continue;
+        }
+        // Trim what now hangs in the open: only at joints that were
+        // joints before (a free end of a pour net rests in its fill).
+        let mut deg0 = vec![0usize; n_nodes];
+        for &(a, b) in &ends {
+            deg0[a] += 1;
+            deg0[b] += 1;
+        }
+        loop {
+            let mut deg = vec![0usize; n_nodes];
+            for (si, &(a, b)) in ends.iter().enumerate() {
+                if keep[si] {
+                    deg[a] += 1;
+                    deg[b] += 1;
+                }
+            }
+            let mut cut = false;
+            for (si, &(a, b)) in ends.iter().enumerate() {
+                if keep[si]
+                    && !host[si]
+                    && ((deg[a] == 1 && !anchor[a] && deg0[a] >= 2)
+                        || (deg[b] == 1 && !anchor[b] && deg0[b] >= 2))
+                {
+                    keep[si] = false;
+                    cut = true;
+                }
+            }
+            if !cut {
+                break;
+            }
+        }
+        let before = match sinks_before {
+            Some(n) => n,
+            None => pathfinder::count_connected_sinks(board, final_routes),
+        };
+        let old = final_routes[ni].clone();
+        {
+            let r = &mut final_routes[ni];
+            let mut k = 0usize;
+            r.segments.retain(|_| {
+                k += 1;
+                keep[k - 1]
+            });
+            r.path_spans.clear();
+            r.path_parents.clear();
+            r.via_spans.clear();
+        }
+        let after = pathfinder::count_connected_sinks(board, final_routes);
+        if after < before {
+            info!(
+                "loop drop: '{}' left as drawn ({} ring piece(s), connected pins {before} -> {after} without them)",
+                board.nets[ni].name, dropped
+            );
+            final_routes[ni] = old;
+            sinks_before = Some(before);
+        } else {
+            sinks_before = Some(after);
+            info!(
+                "loop drop: '{}' {} track piece(s) of closed ring(s) removed",
+                board.nets[ni].name,
+                old.segments.len() - final_routes[ni].segments.len()
+            );
+        }
+    }
 }
 
 fn probe_seg_at(board: &Board, final_routes: &[Route], tag: &str) {
