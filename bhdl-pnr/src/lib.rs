@@ -81,6 +81,23 @@ fn measured_noise_mv(result: &PnrResult) -> Option<f64> {
     Some(total)
 }
 
+/// Track length plus the router's via price per via, over the routes a
+/// trial ships: the cost the octo router itself minimises.
+fn shipped_copper_cost(result: &PnrResult) -> f64 {
+    let via = routing::octo::via_cost_mm();
+    result
+        .routes
+        .iter()
+        .map(|r| {
+            r.segments
+                .iter()
+                .map(|s| s.length())
+                .sum::<f64>()
+                + via * r.vias.len() as f64
+        })
+        .sum()
+}
+
 /// Trial dominance: legality first (residual pad overlaps), then
 /// connected sinks, then — ONLY on boards with a measured IBIS edge
 /// (P5 stage 2) — lower total measured crosstalk noise, then HPWL.
@@ -130,6 +147,18 @@ fn trial_dominated(result: &PnrResult, best: &PnrResult, has_measured: bool) -> 
         let bn = measured_noise_mv(best).unwrap_or(0.0);
         if (rn - bn).abs() > 1e-9 {
             return rn > bn;
+        }
+    }
+    // SHIPPED COPPER (octo path): equally connected, equally clean
+    // trials compete on what the board carries, in the router's own
+    // currency (track length plus the via price). HPWL is a placement
+    // estimate and ranked a 26-via 2877 mm board over a 20-via 2648 mm
+    // one (mixer seed 1).
+    if routing::octo::enabled() {
+        let (rc, bc) = (shipped_copper_cost(result), shipped_copper_cost(best));
+        log::info!("trial compare: shipped copper cost {rc:.0}/{bc:.0} mm");
+        if (rc - bc).abs() > 1.0 {
+            return rc > bc;
         }
     }
     // DETOUR ENVELOPE (fidelity boards only): equally-connected,
@@ -374,7 +403,11 @@ pub fn place_and_route_best_of(
                 && result.drc_violations.is_empty()
                 && r_over == 0;
             best = Some(result);
-            if perfect && !has_measured {
+            // Octo path: the tier's trials are already solved, so let
+            // every clean one compete on shipped copper instead of
+            // taking the first (mixer seed 1: trial 1 shipped 26 vias
+            // 2877 mm, a later clean trial 20 vias 2648 mm).
+            if perfect && !has_measured && !routing::octo::enabled() {
                 info!(
                     "Trial {} fully connected with no DRC — skipping remaining trials",
                     trial + 1
