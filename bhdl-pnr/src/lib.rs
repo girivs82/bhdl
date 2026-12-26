@@ -87,6 +87,14 @@ fn measured_noise_mv(result: &PnrResult) -> Option<f64> {
 fn trial_dominated(result: &PnrResult, best: &PnrResult, has_measured: bool) -> bool {
     let r_over = legalization::residual_pad_overlaps(&result.board);
     let b_over = legalization::residual_pad_overlaps(&best.board);
+    log::info!(
+        "trial compare (new against best): pad overlaps {r_over}/{b_over}, sinks {}/{}, pour defects {}/{}, drc {}/{}, detour p90 {:.3}/{:.3}, hpwl {:.1}/{:.1}",
+        result.metrics.connected_sinks, best.metrics.connected_sinks,
+        result.metrics.pour_defects, best.metrics.pour_defects,
+        result.drc_violations.len(), best.drc_violations.len(),
+        result.metrics.detour_p90, best.metrics.detour_p90,
+        result.metrics.hpwl_mm, best.metrics.hpwl_mm,
+    );
     if r_over != b_over {
         return r_over > b_over;
     }
@@ -1748,6 +1756,15 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         info!("Detailed placement: HPWL {:.1} -> {:.1}mm ({:.1}%)",
             wl0, wl1, (wl0 - wl1) / wl0 * 100.0);
     }
+    if log::log_enabled!(log::Level::Info) {
+        for (a, b) in legalization::residual_pad_overlap_pairs(&board) {
+            info!(
+                "pad overlap after detailed placement: '{}' ({:.2},{:.2}) and '{}' ({:.2},{:.2})",
+                board.components[a].refdes, board.components[a].x, board.components[a].y,
+                board.components[b].refdes, board.components[b].x, board.components[b].y
+            );
+        }
+    }
     // 4.55 Pin-side (BHDL_PNR_PINSIDE=1): each free two-pad part goes
     // beside the pin it serves, pads facing. Rigid block members stay
     // where their block put them.
@@ -1773,6 +1790,15 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             );
         }
     }
+    if log::log_enabled!(log::Level::Info) {
+        for (a, b) in legalization::residual_pad_overlap_pairs(&board) {
+            info!(
+                "pad overlap after pin-side: '{}' ({:.2},{:.2}) and '{}' ({:.2},{:.2})",
+                board.components[a].refdes, board.components[a].x, board.components[a].y,
+                board.components[b].refdes, board.components[b].x, board.components[b].y
+            );
+        }
+    }
     // 4.6 Alignment (BHDL_PNR_ALIGN=1): free parts join a near
     // neighbour's centre line, so the placement reads as rows and
     // columns. Rigid block members stay where their block put them.
@@ -1789,6 +1815,15 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                 moved,
                 wl0,
                 placement::analytical::compute_hpwl(&board)
+            );
+        }
+    }
+    if log::log_enabled!(log::Level::Info) {
+        for (a, b) in legalization::residual_pad_overlap_pairs(&board) {
+            info!(
+                "pad overlap after alignment: '{}' ({:.2},{:.2}) and '{}' ({:.2},{:.2})",
+                board.components[a].refdes, board.components[a].x, board.components[a].y,
+                board.components[b].refdes, board.components[b].x, board.components[b].y
             );
         }
     }
@@ -3156,7 +3191,17 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     // to a legally-sited via. A pad with no legal site within reach
     // stays honestly unconnected.
     {
-        let dropped = plane_drop_pass(&board, &mut final_routes);
+        let mut dropped = plane_drop_pass(&board, &mut final_routes);
+        // Sites clear of the pads come first; a pad that found none
+        // may take a via in the pad as the last resort.
+        if routing::octo::enabled() {
+            let _last_resort = geom::allow_via_in_pad();
+            let more = plane_drop_pass(&board, &mut final_routes);
+            if more > 0 {
+                info!("plane via drops: {more} pad(s) had no site clear of the pad and took a via in it");
+            }
+            dropped += more;
+        }
         if dropped > 0 {
             info!("plane via drops: {} surface pad(s) connected", dropped);
         }
@@ -6367,9 +6412,23 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     }
     probe_dangling_vias(&board, &final_routes, "pre-metrics");
     probe_seg_at(&board, &final_routes, "pre-metrics");
-    let pour_defects = pour_defect_count(&board, &final_routes) + pour_bridge_residual;
-    if pour_defects > 0 {
-        info!("pour defects (trial currency): {pour_defects}");
+    // The bridge residual is a count taken in the middle of the repair
+    // passes: later passes join what the bridge could not, and on the
+    // octo path most of what it could not bridge are pieces the writer
+    // leaves out anyway. There the final copper alone is judged (the
+    // count on it, and the connected sinks before it), or a clean
+    // layout loses to a worse one on a stale number (mixer seed 7: 27
+    // vias against 50, both clean at the oracle).
+    let final_defects = pour_defect_count(&board, &final_routes);
+    let pour_defects = if routing::octo::enabled() {
+        final_defects
+    } else {
+        final_defects + pour_bridge_residual
+    };
+    if pour_defects > 0 || pour_bridge_residual > 0 {
+        info!(
+            "pour defects (trial currency): {pour_defects} ({final_defects} on final copper, {pour_bridge_residual} bridge residual)"
+        );
     }
 
     let (detour_p50, detour_p90, detour_nets) = detour_stats(&board, &final_routes);
@@ -6519,7 +6578,23 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
         // machinery do what no local rung could: prefer a routing
         // whose pour never fractured in the first place.
         if let Some(polys) = output::kicad::emission_fill_polys(board, final_routes, ni) {
-            defects += pour_severed_fragments(board, final_routes, ni, &polys).len();
+            // Judge the fill that ships: on the octo path the writer
+            // leaves out pieces whose pads already hang together by
+            // tracks, so they are no defect (mixer seed 7: the layout
+            // with 27 vias lost to one with 50 on four such pieces,
+            // both clean at the oracle).
+            let polys = if routing::octo::enabled()
+                && std::env::var("BHDL_PNR_KEEP_IDLE_FILL").is_err()
+            {
+                output::kicad::drop_idle_pieces(board, net.id, pl, polys, final_routes.get(ni))
+            } else {
+                polys
+            };
+            let severed = pour_severed_fragments(board, final_routes, ni, &polys).len();
+            if severed > 0 {
+                log::info!("pour defects: '{}' {severed} severed fill piece(s)", net.name);
+            }
+            defects += severed;
             // (d) DANGLING TRACK ENDS on the pour net — the oracle's
             // track_dangling. The fill is already in hand here, so
             // this is the one place the test is affordable inside the
@@ -6597,6 +6672,7 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
                     if sg.layer == pl && inside(e.0, e.1) {
                         continue;
                     }
+                    log::info!("pour defects: '{}' free track end at ({:.2},{:.2})", net.name, e.0, e.1);
                     defects += 1;
                 }
             }
@@ -6605,13 +6681,20 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
         // after all stitching (a routed bridge merges labels because
         // the raster is rebuilt from the final routes).
         if let Some(raster) = output::kicad::pour_raster(board, final_routes, ni) {
-            if raster.n_labels > 1 {
+            // On the octo path fill areas are joined by tracks and vias
+            // on the other face as a matter of course, which this raster
+            // of one face cannot see; the severed-piece test above, on
+            // the fill that ships, is the judge there.
+            if raster.n_labels > 1 && !routing::octo::enabled() {
                 let anchors = output::kicad::plane_anchor_points(board, final_routes, ni);
                 let labels: std::collections::BTreeSet<u32> = anchors
                     .iter()
                     .map(|&(ax, ay)| raster.label_at(ax, ay))
                     .filter(|&l| l != 0)
                     .collect();
+                if labels.len() > 1 {
+                    log::info!("pour defects: '{}' anchors on {} separate fill areas", net.name, labels.len());
+                }
                 defects += labels.len().saturating_sub(1);
             }
             // (c) DANGLING drops: a via whose pour-layer end lands in
@@ -6628,6 +6711,7 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
                             || (v.x - sg.end.0).hypot(v.y - sg.end.1) < 0.01)
                 });
                 if !tracked {
+                    log::info!("pour defects: '{}' via at ({:.2},{:.2}) ends in a gap of the fill", net.name, v.x, v.y);
                     defects += 1;
                 }
             }
@@ -6680,6 +6764,7 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
                 }
             });
             if !has_live_drop {
+                log::info!("pour defects: '{}' far-side pad at ({px:.2},{py:.2}) has no drop", net.name);
                 defects += 1;
             }
         }
@@ -8507,6 +8592,22 @@ fn island_bridge_pad(
                     cands.push(((vx, vy), rr));
                 }
             }
+            // On the octo path the pad itself is the LAST site tried, as
+            // the note above means it, and a site whose hole would sit
+            // in another pad of the net is passed over: a via in a
+            // surface pad starves the joint of solder (mixer: 8 and 13
+            // such vias on seeds 7 and 123, most from here).
+            let mut cands = cands;
+            if routing::octo::enabled() {
+                let in_pad: Vec<((f64, f64), f64)> = cands
+                    .iter()
+                    .copied()
+                    .filter(|&((x, y), _)| hole_in_surface_pad(board, net_id, x, y))
+                    .collect();
+                cands.retain(|&((x, y), _)| !hole_in_surface_pad(board, net_id, x, y));
+                cands.truncate(11);
+                cands.extend(in_pad.into_iter().filter(|c| c.1 <= 0.01));
+            }
             let far_cands = cands;
             for &((vx, vy), rr) in far_cands.iter().take(12) {
                 let path = if rr <= 0.01 {
@@ -9345,11 +9446,16 @@ fn final_tidy(board: &Board, final_routes: &mut [Route]) {
     if !routing::octo::enabled() || std::env::var("BHDL_PNR_NO_FINAL_TIDY").is_ok() {
         return;
     }
+    // Ground, bias and supply tracks on a pour net are drawn by the same
+    // hand and repaired by the same passes; they need the same clean-up
+    // (mixer seed 7: 31 short stair corners to 9, 816 segments to 568).
+    vias_off_pads(board, final_routes);
+    let pour_too = std::env::var("BHDL_PNR_TIDY_SKIP_POUR").is_err();
     let eligible: Vec<bool> = board
         .nets
         .iter()
         .enumerate()
-        .map(|(i, n)| n.plane_layer.is_none() && !final_routes[i].segments.is_empty())
+        .map(|(i, n)| (pour_too || n.plane_layer.is_none()) && !final_routes[i].segments.is_empty())
         .collect();
     match routing::octo::tidy_board(board, final_routes, &eligible) {
         Ok(redrawn) => {
@@ -9363,6 +9469,301 @@ fn final_tidy(board: &Board, final_routes: &mut [Route]) {
             }
         }
         Err(e) => log::warn!("final tidy: board could not be read back ({e}); tracks left as drawn"),
+    }
+    drop_track_loops(board, final_routes);
+}
+
+/// Would a via hole at this point sit in a surface pad of the net?
+fn hole_in_surface_pad(board: &Board, net_id: NetId, x: f64, y: f64) -> bool {
+    let hole_r = board.layer_stack.via.drill_mm / 2.0;
+    board.components.iter().any(|comp| {
+        let (co, sn) = (comp.theta.cos(), comp.theta.sin());
+        let quarter = ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2);
+        comp.pins.iter().filter(|p| !p.unplaced && p.net == Some(net_id)).any(|p| {
+            let Some(pad) = p.pad.as_ref() else { return false };
+            if pad.drill_mm.is_some() {
+                return false;
+            }
+            let (gx, gy) = (comp.x + p.dx * co - p.dy * sn, comp.y + p.dx * sn + p.dy * co);
+            let (hx, hy) = if quarter == 1 {
+                (pad.height_mm / 2.0, pad.width_mm / 2.0)
+            } else {
+                (pad.width_mm / 2.0, pad.height_mm / 2.0)
+            };
+            (x - gx).abs() < hx + hole_r && (y - gy).abs() < hy + hole_r
+        })
+    })
+}
+
+/// A via in a surface pad draws the solder down its hole: the joint is
+/// starved and a small part can stand up on one end. The octo router
+/// never places one, but the grid router that rebuilds a net ripped by a
+/// repair pass does (mixer seed 7: three resistor pads of one channel
+/// output, each with a via in it). A signal net that carries such a via
+/// is routed again by the octo router, the rest of the board held as it
+/// is, and the new copper is taken when it reaches every pin.
+fn vias_off_pads(board: &Board, final_routes: &mut [Route]) {
+    let last = board.layer_stack.layers.len().saturating_sub(1);
+    let hole_r = board.layer_stack.via.drill_mm / 2.0;
+    let mut wanted = vec![false; board.nets.len()];
+    for (ni, net) in board.nets.iter().enumerate() {
+        if net.plane_layer.is_some() || final_routes[ni].vias.is_empty() {
+            continue;
+        }
+        'net: for comp in &board.components {
+            let (co, sn) = (comp.theta.cos(), comp.theta.sin());
+            let quarter = ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2);
+            let _face = match comp.side {
+                BoardSide::Top => 0usize,
+                BoardSide::Bottom => last,
+            };
+            for p in comp.pins.iter().filter(|p| !p.unplaced && p.net == Some(net.id)) {
+                let Some(pad) = p.pad.as_ref() else { continue };
+                if pad.drill_mm.is_some() {
+                    continue;
+                }
+                let (gx, gy) = (comp.x + p.dx * co - p.dy * sn, comp.y + p.dx * sn + p.dy * co);
+                let (hx, hy) = if quarter == 1 {
+                    (pad.height_mm / 2.0, pad.width_mm / 2.0)
+                } else {
+                    (pad.width_mm / 2.0, pad.height_mm / 2.0)
+                };
+                if final_routes[ni]
+                    .vias
+                    .iter()
+                    .any(|v| (v.x - gx).abs() < hx + hole_r && (v.y - gy).abs() < hy + hole_r)
+                {
+                    wanted[ni] = true;
+                    break 'net;
+                }
+            }
+        }
+    }
+    if !wanted.iter().any(|&w| w) {
+        return;
+    }
+    let existing: Vec<Route> = final_routes
+        .iter()
+        .enumerate()
+        .map(|(i, r)| if wanted[i] { Route::empty(r.net_id) } else { r.clone() })
+        .collect();
+    match routing::octo::route_board(board, &existing, &wanted) {
+        Ok(new_routes) => {
+            for (i, r) in new_routes.into_iter().enumerate() {
+                if !wanted[i] {
+                    continue;
+                }
+                if pathfinder::unreached_sink_count(&board.nets[i], board, &r) == 0 {
+                    info!(
+                        "vias off pads: '{}' routed again ({} via(s), was {})",
+                        board.nets[i].name,
+                        r.vias.len(),
+                        final_routes[i].vias.len()
+                    );
+                    final_routes[i] = r;
+                } else {
+                    info!("vias off pads: '{}' could not be routed again whole; left as drawn", board.nets[i].name);
+                }
+            }
+        }
+        Err(e) => log::warn!("vias off pads: board could not be read back ({e}); left as drawn"),
+    }
+}
+
+/// A signal net is a tree: a closed ring of track adds nothing and
+/// reads as a knot (mixer seed 7: a 0.7 mm diamond and a 2 x 0.5 mm box
+/// on one channel output, left where repairs re-joined a net that was
+/// already joined). Per net: keep the shortest tree over
+/// the track joints (vias and pads join for free), drop the rest, then
+/// trim ends left hanging in the open. A net is put back as it was if
+/// any pad would lose its connection.
+fn drop_track_loops(board: &Board, final_routes: &mut [Route]) {
+    const Q: f64 = 1e-3; // joints within a micron are one joint
+    let key = |layer: usize, p: (f64, f64)| -> (usize, i64, i64) {
+        (layer, (p.0 / Q).round() as i64, (p.1 / Q).round() as i64)
+    };
+    let last = board.layer_stack.layers.len().saturating_sub(1);
+    let mut sinks_before: Option<usize> = None;
+    for ni in 0..board.nets.len() {
+        let net = &board.nets[ni];
+        if final_routes[ni].segments.len() < 3 {
+            continue;
+        }
+        let route = &final_routes[ni];
+        let mut ids: std::collections::BTreeMap<(usize, i64, i64), usize> = Default::default();
+        let mut node = |k: (usize, i64, i64)| -> usize {
+            let n = ids.len();
+            *ids.entry(k).or_insert(n)
+        };
+        let ends: Vec<(usize, usize)> = route
+            .segments
+            .iter()
+            .map(|sg| (node(key(sg.layer, sg.start)), node(key(sg.layer, sg.end))))
+            .collect();
+        let n_nodes = ends.iter().map(|&(a, b)| a.max(b) + 1).max().unwrap_or(0);
+        let mut parent: Vec<usize> = (0..n_nodes).collect();
+        fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        // Where each joint sits, to test it against vias, pads and spans.
+        let mut at: Vec<(usize, (f64, f64))> = vec![(0, (0.0, 0.0)); n_nodes];
+        for (si, sg) in route.segments.iter().enumerate() {
+            at[ends[si].0] = (sg.layer, sg.start);
+            at[ends[si].1] = (sg.layer, sg.end);
+        }
+        // Anchors: joints on a pad or a via (they join for free and may
+        // not be trimmed), and joints resting on the span of another
+        // track of the net (a tee the joint table does not see).
+        let mut anchor = vec![false; n_nodes];
+        let via_r = board.layer_stack.via.pad_mm / 2.0;
+        for v in &route.vias {
+            let mut first: Option<usize> = None;
+            for k in 0..n_nodes {
+                let dv = (at[k].1 .0 - v.x).hypot(at[k].1 .1 - v.y);
+                if dv <= via_r {
+                    anchor[k] = true;
+                }
+                // Joined only at the via's centre, as the connection
+                // count reads it.
+                if dv < 0.02 {
+                    match first {
+                        None => first = Some(k),
+                        Some(f) => {
+                            let (a, b) = (find(&mut parent, f), find(&mut parent, k));
+                            parent[a] = b;
+                        }
+                    }
+                }
+            }
+        }
+        for comp in &board.components {
+            let (co, sn) = (comp.theta.cos(), comp.theta.sin());
+            let quarter = ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2);
+            let face = match comp.side {
+                BoardSide::Top => 0usize,
+                BoardSide::Bottom => last,
+            };
+            for p in comp.pins.iter().filter(|p| !p.unplaced && p.net == Some(net.id)) {
+                let (gx, gy) = (comp.x + p.dx * co - p.dy * sn, comp.y + p.dx * sn + p.dy * co);
+                let (pw, ph) = p.pad.as_ref().map(|pd| (pd.width_mm, pd.height_mm)).unwrap_or((0.5, 0.5));
+                let (hx, hy) = if quarter == 1 { (ph / 2.0, pw / 2.0) } else { (pw / 2.0, ph / 2.0) };
+                let tht = p.pad.as_ref().map_or(false, |pd| pd.drill_mm.is_some());
+                for k in 0..n_nodes {
+                    // Generous by half a track: an end that only laps
+                    // the pad's edge is on the pad.
+                    if (tht || at[k].0 == face)
+                        && (at[k].1 .0 - gx).abs() <= hx + 0.1
+                        && (at[k].1 .1 - gy).abs() <= hy + 0.1
+                    {
+                        // An anchor, not a join: two tracks that meet
+                        // only on a pad are both kept.
+                        anchor[k] = true;
+                    }
+                }
+            }
+        }
+        // A track that carries such a tee is never trimmed either.
+        let mut host = vec![false; route.segments.len()];
+        for k in 0..n_nodes {
+            for (si, sg) in route.segments.iter().enumerate() {
+                if sg.layer == at[k].0
+                    && ends[si].0 != k
+                    && ends[si].1 != k
+                    && geom::point_segment_dist(at[k].1, sg.start, sg.end) <= sg.width_mm / 2.0
+                {
+                    anchor[k] = true;
+                    host[si] = true;
+                }
+            }
+        }
+        // Shortest tree: tracks in order of length; one that closes a
+        // ring is left out.
+        let len = |si: usize| {
+            let sg = &route.segments[si];
+            (sg.start.0 - sg.end.0).hypot(sg.start.1 - sg.end.1)
+        };
+        let mut order: Vec<usize> = (0..route.segments.len()).collect();
+        order.sort_by(|&a, &b| len(a).partial_cmp(&len(b)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+        let mut keep = vec![true; route.segments.len()];
+        let mut dropped = 0usize;
+        for &si in &order {
+            let (a, b) = (find(&mut parent, ends[si].0), find(&mut parent, ends[si].1));
+            if a == b {
+                keep[si] = false;
+                dropped += 1;
+            } else {
+                parent[a] = b;
+            }
+        }
+        if dropped == 0 {
+            continue;
+        }
+        // Trim what now hangs in the open: only at joints that were
+        // joints before (a free end of a pour net rests in its fill).
+        let mut deg0 = vec![0usize; n_nodes];
+        for &(a, b) in &ends {
+            deg0[a] += 1;
+            deg0[b] += 1;
+        }
+        loop {
+            let mut deg = vec![0usize; n_nodes];
+            for (si, &(a, b)) in ends.iter().enumerate() {
+                if keep[si] {
+                    deg[a] += 1;
+                    deg[b] += 1;
+                }
+            }
+            let mut cut = false;
+            for (si, &(a, b)) in ends.iter().enumerate() {
+                if keep[si]
+                    && !host[si]
+                    && ((deg[a] == 1 && !anchor[a] && deg0[a] >= 2)
+                        || (deg[b] == 1 && !anchor[b] && deg0[b] >= 2))
+                {
+                    keep[si] = false;
+                    cut = true;
+                }
+            }
+            if !cut {
+                break;
+            }
+        }
+        let before = match sinks_before {
+            Some(n) => n,
+            None => pathfinder::count_connected_sinks(board, final_routes),
+        };
+        let old = final_routes[ni].clone();
+        {
+            let r = &mut final_routes[ni];
+            let mut k = 0usize;
+            r.segments.retain(|_| {
+                k += 1;
+                keep[k - 1]
+            });
+            r.path_spans.clear();
+            r.path_parents.clear();
+            r.via_spans.clear();
+        }
+        let after = pathfinder::count_connected_sinks(board, final_routes);
+        if after < before {
+            info!(
+                "loop drop: '{}' left as drawn ({} ring piece(s), connected pins {before} -> {after} without them)",
+                board.nets[ni].name, dropped
+            );
+            final_routes[ni] = old;
+            sinks_before = Some(before);
+        } else {
+            sinks_before = Some(after);
+            info!(
+                "loop drop: '{}' {} track piece(s) of closed ring(s) removed",
+                board.nets[ni].name,
+                old.segments.len() - final_routes[ni].segments.len()
+            );
+        }
     }
 }
 
@@ -10294,6 +10695,9 @@ fn pour_split_group_join(board: &Board, final_routes: &mut Vec<Route>) -> usize 
 }
 
 fn pour_unserved_pad_route(board: &Board, final_routes: &mut Vec<Route>) -> usize {
+    // The last rung for a pad nothing else reached: a via in the pad is
+    // better than an open pin.
+    let _last_resort = geom::allow_via_in_pad();
     let mut joined = 0usize;
     // Phase 1 is read-only: the fill mirror borrows final_routes, so
     // collect every repair before touching anything.
@@ -10764,8 +11168,31 @@ fn pour_unserved_pad_route(board: &Board, final_routes: &mut Vec<Route>) -> usiz
                             final_routes,
                             Some(net_id),
                         );
+                        // Fill vertices crowd along curves, so the six
+                        // nearest are one spot seen six times; when a
+                        // track walls that spot off, every try fails
+                        // the same way (mixer seed 7: an op-amp input
+                        // 1 mm from the fill across a supply track,
+                        // free board on its other side). On the octo
+                        // path the tries are spread: each at least
+                        // 2 mm from the ones before it.
+                        if routing::octo::enabled() {
+                            let mut spread: Vec<((f64, f64), usize, f64)> = Vec::new();
+                            for &v in &verts {
+                                if v.2 > 20.0 || spread.len() >= 10 {
+                                    break;
+                                }
+                                if spread.iter().all(|s| {
+                                    s.1 != v.1 || (s.0 .0 - v.0 .0).hypot(s.0 .1 - v.0 .1) >= 2.0
+                                }) {
+                                    spread.push(v);
+                                }
+                            }
+                            verts = spread;
+                        }
+                        let tries = if routing::octo::enabled() { 10 } else { 6 };
                         let mut ml_done = false;
-                        for &(dst, dst_layer, d) in verts.iter().take(6) {
+                        for &(dst, dst_layer, d) in verts.iter().take(tries) {
                             if d > 20.0 {
                                 break;
                             }
@@ -13328,12 +13755,55 @@ fn pour_pin_straps(board: &Board, final_routes: &mut [Route], wanted: &[bool]) -
 /// A certified channel solve, in BOARD coordinates: the reference
 /// members' placements AND the certified copper. Parent NetIds are
 /// preserved (mini nets are clones of parent nets).
+#[derive(Clone)]
 struct CertifiedChannel {
     placements: Vec<(usize, f64, f64, f64)>,
     routes: Vec<(NetId, Route)>,
+    /// Pairs of parts whose pads touch in this solve's placement. The
+    /// copies inherit them, and a board that ships one loses to any
+    /// board that ships none.
+    pad_overlaps: usize,
 }
 
 fn solve_channel_miniboard(
+    board: &Board,
+    free_members: &[usize],
+    region: (f64, f64, f64, f64),
+    config: &PnrConfig,
+    seed: u64,
+) -> Option<CertifiedChannel> {
+    // The same small problem comes back several times in one run (each
+    // recovery round of a placement trial asks again with nothing
+    // changed), and the solve is a pure function of what is hashed here.
+    use std::hash::{Hash, Hasher};
+    static SOLVED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Option<CertifiedChannel>>>> =
+        std::sync::OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut h);
+    free_members.hash(&mut h);
+    for v in [region.0, region.1, region.2, region.3] {
+        v.to_bits().hash(&mut h);
+    }
+    for c in &board.components {
+        (c.x.to_bits(), c.y.to_bits(), c.theta.to_bits(), c.side == BoardSide::Bottom).hash(&mut h);
+        format!("{:?}", c.placement).hash(&mut h);
+    }
+    board.nets.len().hash(&mut h);
+    format!("{:?}", board.config.outline).hash(&mut h);
+    (board.config.min_spacing_mm.to_bits(), board.config.min_trace_width_mm.to_bits(), board.config.edge_clearance_mm.to_bits()).hash(&mut h);
+    let key = h.finish();
+    if std::env::var("BHDL_PNR_NO_CHANNEL_CACHE").is_err() {
+        if let Some(hit) = SOLVED.get_or_init(Default::default).lock().unwrap().get(&key) {
+            info!("channel mini-solve: same problem as before, result reused");
+            return hit.clone();
+        }
+    }
+    let got = solve_channel_miniboard_uncached(board, free_members, region, config, seed);
+    SOLVED.get_or_init(Default::default).lock().unwrap().insert(key, got.clone());
+    got
+}
+
+fn solve_channel_miniboard_uncached(
     board: &Board,
     free_members: &[usize],
     region: (f64, f64, f64, f64),
@@ -13365,7 +13835,7 @@ fn solve_channel_miniboard(
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(4)
                 .max(1);
-            let via_mm = crate::routing::octo::route::Params::default().via_cost;
+            let via_mm = crate::routing::octo::via_cost_mm();
             let cost = |c: &CertifiedChannel| -> (usize, f64, f64) {
                 let vias: usize = c.routes.iter().map(|(_, r)| r.vias.len()).sum();
                 let len: f64 = c
@@ -13377,12 +13847,19 @@ fn solve_channel_miniboard(
                             .sqrt()
                     })
                     .sum();
-                (vias, len, len + vias as f64 * via_mm)
+                // A touching pair is copied into every column: worse
+                // than any amount of track.
+                (vias, len, len + vias as f64 * via_mm + c.pad_overlaps as f64 * 1e6)
             };
             let mut best = first;
             let mut best_cost = cost(&best);
             let first_cost = best_cost;
+            // No clean placement among the usual tries: draw a few more.
+            let tries = if best.pad_overlaps > 0 { tries.max(2) * 2 } else { tries };
             for t in 1..tries {
+                if t >= 4 && best.pad_overlaps == 0 {
+                    break;
+                }
                 let alt_seed = seed
                     .wrapping_add(attempt as u64)
                     .wrapping_add((t as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -13405,8 +13882,8 @@ fn solve_channel_miniboard(
             }
             if tries > 1 {
                 info!(
-                    "channel mini-solve: best of {tries}: {} via(s) {:.0}mm (first solve {} via(s) {:.0}mm)",
-                    best_cost.0, best_cost.1, first_cost.0, first_cost.1
+                    "channel mini-solve: best of {tries}: {} via(s) {:.0}mm, {} touching pair(s) (first solve {} via(s) {:.0}mm)",
+                    best_cost.0, best_cost.1, best.pad_overlaps, first_cost.0, first_cost.1
                 );
             }
             return Some(best);
@@ -13902,6 +14379,7 @@ fn solve_channel_miniboard_attempt(
         routes.push((n.id, t));
     }
     Some(CertifiedChannel {
+        pad_overlaps: legalization::residual_pad_overlaps(&result.board),
         placements: free_members
             .iter()
             .zip(&free_ids)
