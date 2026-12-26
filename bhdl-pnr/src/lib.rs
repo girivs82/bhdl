@@ -5789,43 +5789,7 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     via_anchor_check(&board, &final_routes, "final");
 
     let connected_sinks = if routing::octo::enabled() {
-        // The fill that ships, per pour net, without its severed pieces.
-        let fills: Vec<Vec<Vec<(f64, f64)>>> = (0..board.nets.len())
-            .map(|ni| {
-                let net = &board.nets[ni];
-                let Some(pl) = net.plane_layer else { return Vec::new() };
-                let Some(polys) = output::kicad::emission_fill_polys(&board, &final_routes, ni) else {
-                    return Vec::new();
-                };
-                let polys = if std::env::var("BHDL_PNR_KEEP_IDLE_FILL").is_err() {
-                    output::kicad::drop_idle_pieces(&board, net.id, pl, polys, final_routes.get(ni))
-                } else {
-                    polys
-                };
-                let severed: crate::det::HashSet<usize> =
-                    pour_severed_fragments(&board, &final_routes, ni, &polys).into_iter().collect();
-                polys
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(pi, _)| !severed.contains(pi))
-                    .map(|(_, p)| p)
-                    .collect()
-            })
-            .collect();
-        pathfinder::count_connected_sinks_with(&board, &final_routes, &|ni, x, y| {
-            fills[ni].iter().any(|poly| {
-                let mut ins = false;
-                let m = poly.len();
-                for k in 0..m {
-                    let (x1, y1) = poly[k];
-                    let (x2, y2) = poly[(k + 1) % m];
-                    if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
-                        ins = !ins;
-                    }
-                }
-                ins
-            })
-        })
+        connected_sinks_shipped(&board, &final_routes)
     } else {
         pathfinder::count_connected_sinks(&board, &final_routes)
     };
@@ -6482,6 +6446,14 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     // count on it, and the connected sinks before it), or a clean
     // layout loses to a worse one on a stale number (mixer seed 7: 27
     // vias against 50, both clean at the oracle).
+    // The pour repairs above ran after the sinks were counted: count
+    // again on what ships, or the pads they joined read as open (mixer
+    // seed 7: 13 ground pads, each with its track and via in place).
+    let connected_sinks = if routing::octo::enabled() {
+        connected_sinks_shipped(&board, &final_routes)
+    } else {
+        connected_sinks
+    };
     let final_defects = pour_defect_count(&board, &final_routes);
     let pour_defects = if routing::octo::enabled() {
         final_defects
@@ -6617,6 +6589,48 @@ fn detour_stats(board: &Board, final_routes: &[Route]) -> (f64, f64, usize) {
     (pick(0.5), pick(0.9), ratios.len())
 }
 
+/// Connected sinks on the copper and the fill that ship (octo path): a
+/// pour-net pad fed straight by a live piece of the fill counts.
+fn connected_sinks_shipped(board: &Board, final_routes: &[Route]) -> usize {
+        // The fill that ships, per pour net, without its severed pieces.
+        let fills: Vec<Vec<Vec<(f64, f64)>>> = (0..board.nets.len())
+            .map(|ni| {
+                let net = &board.nets[ni];
+                let Some(pl) = net.plane_layer else { return Vec::new() };
+                let Some(polys) = output::kicad::emission_fill_polys(board, final_routes, ni) else {
+                    return Vec::new();
+                };
+                let polys = if std::env::var("BHDL_PNR_KEEP_IDLE_FILL").is_err() {
+                    output::kicad::drop_idle_pieces(board, net.id, pl, polys, final_routes.get(ni))
+                } else {
+                    polys
+                };
+                let severed: crate::det::HashSet<usize> =
+                    pour_severed_fragments(board, final_routes, ni, &polys).into_iter().collect();
+                polys
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(pi, _)| !severed.contains(pi))
+                    .map(|(_, p)| p)
+                    .collect()
+            })
+            .collect();
+        pathfinder::count_connected_sinks_with(board, final_routes, &|ni, x, y| {
+            fills[ni].iter().any(|poly| {
+                let mut ins = false;
+                let m = poly.len();
+                for k in 0..m {
+                    let (x1, y1) = poly[k];
+                    let (x2, y2) = poly[(k + 1) % m];
+                    if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+                        ins = !ins;
+                    }
+                }
+                ins
+            })
+        })
+}
+
 /// Count the pour failures the sink counter can't see — the trial
 /// scorer's blind spot the pour saga exposed: a trial reported "fully
 /// connected" while the oracle found stranded pour islands and
@@ -6640,6 +6654,8 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
         // reported as a zone island. Counting it here lets the trial
         // machinery do what no local rung could: prefer a routing
         // whose pour never fractured in the first place.
+        let mut shipped_polys: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut far_fill: Option<Vec<Vec<(f64, f64)>>> = None;
         if let Some(polys) = output::kicad::emission_fill_polys(board, final_routes, ni) {
             // Judge the fill that ships: on the octo path the writer
             // leaves out pieces whose pads already hang together by
@@ -6658,6 +6674,9 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
                 log::info!("pour defects: '{}' {severed} severed fill piece(s)", net.name);
             }
             defects += severed;
+            if routing::octo::enabled() {
+                shipped_polys = polys.clone();
+            }
             // (d) DANGLING TRACK ENDS on the pour net — the oracle's
             // track_dangling. The fill is already in hand here, so
             // this is the one place the test is affordable inside the
@@ -6735,6 +6754,48 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
                     if sg.layer == pl && inside(e.0, e.1) {
                         continue;
                     }
+                    // The oracle joins a track to fill it touches, on
+                    // either face: an end whose round cap reaches a
+                    // shipped piece, or that lies in the far plane, is
+                    // landed (mixer seed 7: a back ground track inside
+                    // the back plane and a front one ending on a fill
+                    // edge were both counted free; KiCad flags neither).
+                    if routing::octo::enabled() {
+                        let on_far = sg.layer != pl;
+                        let polys_here: &[Vec<(f64, f64)>] = if on_far {
+                            far_fill.get_or_insert_with(|| {
+                                let (_, fills) = output::kicad::export_kicad_pcb_with_fills(board, final_routes);
+                                fills
+                                    .zones
+                                    .iter()
+                                    .filter(|z| z.net_id == net.id && z.layer == sg.layer)
+                                    .flat_map(|z| z.polys.iter().cloned())
+                                    .collect()
+                            })
+                        } else {
+                            &shipped_polys
+                        };
+                        let reach = sg.width_mm / 2.0 + 0.005;
+                        let touches = polys_here.iter().any(|poly| {
+                            let m = poly.len();
+                            let mut ins = false;
+                            let mut near = false;
+                            for k in 0..m {
+                                let (x1, y1) = poly[k];
+                                let (x2, y2) = poly[(k + 1) % m];
+                                if (y1 > e.1) != (y2 > e.1) && e.0 < (x2 - x1) * (e.1 - y1) / (y2 - y1) + x1 {
+                                    ins = !ins;
+                                }
+                                if !near && geom::segment_point_too_close((x1, y1), (x2, y2), e, reach) {
+                                    near = true;
+                                }
+                            }
+                            ins || near
+                        });
+                        if touches {
+                            continue;
+                        }
+                    }
                     log::info!("pour defects: '{}' free track end at ({:.2},{:.2})", net.name, e.0, e.1);
                     defects += 1;
                 }
@@ -6766,6 +6827,25 @@ fn pour_defect_count(board: &Board, final_routes: &[Route]) -> usize {
             // on one layer only, the oracle's via_dangling.
             for v in &final_routes[ni].vias {
                 if raster.label_at(v.x, v.y) != 0 {
+                    continue;
+                }
+                // The raster is a coarse model of one face. A via that
+                // sits in a piece of the fill that ships is landed
+                // (mixer seed 7: two stitch vias, each inside a shipped
+                // piece and the back plane, counted as dangling).
+                let in_shipped = shipped_polys.iter().any(|poly| {
+                    let mut ins = false;
+                    let m = poly.len();
+                    for k in 0..m {
+                        let (x1, y1) = poly[k];
+                        let (x2, y2) = poly[(k + 1) % m];
+                        if (y1 > v.y) != (y2 > v.y) && v.x < (x2 - x1) * (v.y - y1) / (y2 - y1) + x1 {
+                            ins = !ins;
+                        }
+                    }
+                    ins
+                });
+                if in_shipped {
                     continue;
                 }
                 let tracked = final_routes[ni].segments.iter().any(|sg| {
