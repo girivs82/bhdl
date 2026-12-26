@@ -46,11 +46,14 @@ pub struct Params {
     pub pad_halo: f64,
     /// Extra cost, as a fraction of length, of running inside that strip.
     pub pad_halo_cost: f64,
+    /// Extra cost, as a fraction of length, of running under a part the net
+    /// does not belong to, on the side the part sits on; 0 turns it off.
+    pub under_part_cost: f64,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { grid: 0, via_cost: 12.0, bend_cost: 0.4, pour_cost: 0.5, max_rounds: 40, verbose: false, no_tidy: false, skip_nets: Vec::new(), layer_bias: None, no_route_layers: 0, heur_weight: 24, pad_halo: 0.4, pad_halo_cost: 1.0 }
+        Params { grid: 0, via_cost: 50.0, bend_cost: 0.4, pour_cost: 0.5, max_rounds: 40, verbose: false, no_tidy: false, skip_nets: Vec::new(), layer_bias: None, no_route_layers: 0, heur_weight: 24, pad_halo: 0.4, pad_halo_cost: 1.0, under_part_cost: 1.0 }
     }
 }
 
@@ -133,6 +136,11 @@ pub struct Router<'a> {
     stat_via: Vec<Vec<u32>>,
     /// Like `stat_track`, for the strip around pads a track should avoid.
     near_pad: Vec<Vec<u32>>,
+    /// Per layer: the part (index + 1) whose body covers this cell on that
+    /// side of the board, 0 for open board.
+    under: Vec<Vec<u16>>,
+    /// Nets with a pad on each part; those may run under it.
+    part_nets: Vec<Vec<NetId>>,
     occ_track: Vec<Vec<u16>>,
     occ_via: Vec<Vec<u16>>,
     /// Routed vias whose extra room (`pad_halo`) a track centred here would enter, per class.
@@ -228,6 +236,8 @@ impl<'a> Router<'a> {
             stat_track: vec![vec![0; cells]; nrc * nl],
             stat_via: vec![vec![0; cells]; nrc],
             near_pad: vec![vec![0; cells]; nrc * nl],
+            under: vec![vec![0; cells]; nl],
+            part_nets: Vec::new(),
             occ_track: vec![vec![0; cells]; nrc * nl],
             occ_via: vec![vec![0; cells]; nrc],
             via_halo: vec![vec![0; cells]; nrc],
@@ -247,6 +257,7 @@ impl<'a> Router<'a> {
             pres: 0,
             expansions: 0,
         };
+        r.stamp_parts();
         r.raster_pours();
         r.make_jobs(&class_of);
         log::debug!(
@@ -256,6 +267,36 @@ impl<'a> Router<'a> {
         r
     }
 
+    /// Mark the cells each part's body covers, on the side it sits on.
+    fn stamp_parts(&mut self) {
+        if self.params.under_part_cost <= 0.0 || self.nl == 0 {
+            return;
+        }
+        let board = self.board;
+        for (i, f) in board.footprints.iter().enumerate() {
+            let mut nets: Vec<NetId> = f.pads.iter().map(|p| p.net).filter(|&n| n != 0).collect();
+            nets.sort_unstable();
+            nets.dedup();
+            self.part_nets.push(nets);
+            if i >= u16::MAX as usize - 1 {
+                continue;
+            }
+            let l = if f.back { self.nl - 1 } else { 0 };
+            let b = f.world_courtyard();
+            let x0 = ((b.x0 - self.origin.x + self.g - 1).div_euclid(self.g)).max(0) as i32;
+            let y0 = ((b.y0 - self.origin.y + self.g - 1).div_euclid(self.g)).max(0) as i32;
+            let x1 = ((b.x1 - self.origin.x).div_euclid(self.g)).min(self.w as Nm - 1) as i32;
+            let y1 = ((b.y1 - self.origin.y).div_euclid(self.g)).min(self.h as Nm - 1) as i32;
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let c = self.cell(x, y);
+                    if self.under[l][c] == 0 {
+                        self.under[l][c] = i as u16 + 1;
+                    }
+                }
+            }
+        }
+    }
     fn pt(&self, x: i32, y: i32) -> Pt {
         Pt::new(self.origin.x + x as Nm * self.g, self.origin.y + y as Nm * self.g)
     }
@@ -706,6 +747,7 @@ impl<'a> Router<'a> {
         let bend_cost = (self.params.bend_cost / gmm * STEP as f64) as u32;
         let pour_pct = (self.params.pour_cost * 100.0) as u32;
         let halo_pct = if self.params.pad_halo > 0.0 { (self.params.pad_halo_cost * 100.0) as u32 } else { 0 };
+        let under_pct = (self.params.under_part_cost * 100.0) as u32;
         let pres = self.pres;
         let tepoch = target;
         let hw = self.params.heur_weight;
@@ -787,6 +829,12 @@ impl<'a> Router<'a> {
                 }
                 if halo_pct > 0 && (self.via_halo[rc][ncell] > 0 || self.hugs_pad(rc, l, nx, ny, net)) {
                     cost += base * halo_pct / 100;
+                }
+                if under_pct > 0 {
+                    let u = self.under[l][ncell];
+                    if u != 0 && !self.part_nets[u as usize - 1].contains(&net) {
+                        cost += base * under_pct / 100;
+                    }
                 }
                 let ng = gc.saturating_add(cost);
                 let ni = sidx(l, nx, ny, nd);

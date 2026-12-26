@@ -13728,12 +13728,51 @@ fn pour_pin_straps(board: &Board, final_routes: &mut [Route], wanted: &[bool]) -
 /// A certified channel solve, in BOARD coordinates: the reference
 /// members' placements AND the certified copper. Parent NetIds are
 /// preserved (mini nets are clones of parent nets).
+#[derive(Clone)]
 struct CertifiedChannel {
     placements: Vec<(usize, f64, f64, f64)>,
     routes: Vec<(NetId, Route)>,
 }
 
 fn solve_channel_miniboard(
+    board: &Board,
+    free_members: &[usize],
+    region: (f64, f64, f64, f64),
+    config: &PnrConfig,
+    seed: u64,
+) -> Option<CertifiedChannel> {
+    // The same small problem comes back several times in one run (each
+    // recovery round of a placement trial asks again with nothing
+    // changed), and the solve is a pure function of what is hashed here.
+    use std::hash::{Hash, Hasher};
+    static SOLVED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Option<CertifiedChannel>>>> =
+        std::sync::OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut h);
+    free_members.hash(&mut h);
+    for v in [region.0, region.1, region.2, region.3] {
+        v.to_bits().hash(&mut h);
+    }
+    for c in &board.components {
+        (c.x.to_bits(), c.y.to_bits(), c.theta.to_bits(), c.side == BoardSide::Bottom).hash(&mut h);
+        format!("{:?}", c.placement).hash(&mut h);
+    }
+    board.nets.len().hash(&mut h);
+    format!("{:?}", board.config.outline).hash(&mut h);
+    (board.config.min_spacing_mm.to_bits(), board.config.min_trace_width_mm.to_bits(), board.config.edge_clearance_mm.to_bits()).hash(&mut h);
+    let key = h.finish();
+    if std::env::var("BHDL_PNR_NO_CHANNEL_CACHE").is_err() {
+        if let Some(hit) = SOLVED.get_or_init(Default::default).lock().unwrap().get(&key) {
+            info!("channel mini-solve: same problem as before, result reused");
+            return hit.clone();
+        }
+    }
+    let got = solve_channel_miniboard_uncached(board, free_members, region, config, seed);
+    SOLVED.get_or_init(Default::default).lock().unwrap().insert(key, got.clone());
+    got
+}
+
+fn solve_channel_miniboard_uncached(
     board: &Board,
     free_members: &[usize],
     region: (f64, f64, f64, f64),
@@ -13765,7 +13804,7 @@ fn solve_channel_miniboard(
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(4)
                 .max(1);
-            let via_mm = crate::routing::octo::route::Params::default().via_cost;
+            let via_mm = crate::routing::octo::via_cost_mm();
             let cost = |c: &CertifiedChannel| -> (usize, f64, f64) {
                 let vias: usize = c.routes.iter().map(|(_, r)| r.vias.len()).sum();
                 let len: f64 = c
