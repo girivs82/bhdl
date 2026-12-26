@@ -5788,7 +5788,47 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
 
     via_anchor_check(&board, &final_routes, "final");
 
-    let connected_sinks = pathfinder::count_connected_sinks(&board, &final_routes);
+    let connected_sinks = if routing::octo::enabled() {
+        // The fill that ships, per pour net, without its severed pieces.
+        let fills: Vec<Vec<Vec<(f64, f64)>>> = (0..board.nets.len())
+            .map(|ni| {
+                let net = &board.nets[ni];
+                let Some(pl) = net.plane_layer else { return Vec::new() };
+                let Some(polys) = output::kicad::emission_fill_polys(&board, &final_routes, ni) else {
+                    return Vec::new();
+                };
+                let polys = if std::env::var("BHDL_PNR_KEEP_IDLE_FILL").is_err() {
+                    output::kicad::drop_idle_pieces(&board, net.id, pl, polys, final_routes.get(ni))
+                } else {
+                    polys
+                };
+                let severed: crate::det::HashSet<usize> =
+                    pour_severed_fragments(&board, &final_routes, ni, &polys).into_iter().collect();
+                polys
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(pi, _)| !severed.contains(pi))
+                    .map(|(_, p)| p)
+                    .collect()
+            })
+            .collect();
+        pathfinder::count_connected_sinks_with(&board, &final_routes, &|ni, x, y| {
+            fills[ni].iter().any(|poly| {
+                let mut ins = false;
+                let m = poly.len();
+                for k in 0..m {
+                    let (x1, y1) = poly[k];
+                    let (x2, y2) = poly[(k + 1) % m];
+                    if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+                        ins = !ins;
+                    }
+                }
+                ins
+            })
+        })
+    } else {
+        pathfinder::count_connected_sinks(&board, &final_routes)
+    };
 
     // ── Constraint sign-off (constraint synthesis v1) ──
     // Constraints promise, routed copper delivers: a `target vs
@@ -10008,8 +10048,76 @@ fn pour_severed_fragments(
         }
     }
     let main_root = dsu_find(&mut dsu, nseg + nv + main_pi);
-    (0..np)
+    let severed: Vec<usize> = (0..np)
         .filter(|&pi| pi != main_pi && dsu_find(&mut dsu, nseg + nv + pi) != main_root)
+        .collect();
+    if severed.is_empty() || !routing::octo::enabled() {
+        return severed;
+    }
+    // The other face's plane joins what it touches. A piece stitched to
+    // it by a via, or pierced by one of the net's drilled pads, hangs
+    // together with every other piece that reaches the same plane; the
+    // test above knew only this face, so the stitch pass's own vias
+    // went uncredited and a sound layout counted as broken (mixer seed
+    // 7: five "severed" pieces on a board the oracle passes).
+    let n_layers = board.layer_stack.layers.len();
+    let other = if pl == 0 { n_layers - 1 } else { 0 };
+    if n_layers < 2
+        || board.layer_stack.layers.get(other).map(|l| l.kind) != Some(crate::types::LayerKind::Signal)
+    {
+        return severed;
+    }
+    let net_id = board.nets[ni].id;
+    let (_, fills) = output::kicad::export_kicad_pcb_with_fills(board, final_routes);
+    let Some(far) = fills
+        .zones
+        .iter()
+        .filter(|z| z.net_id == net_id && z.layer == other)
+        .flat_map(|z| z.polys.iter())
+        .max_by_key(|p| p.len())
+        .cloned()
+    else {
+        return severed;
+    };
+    dsu.push(dsu.len());
+    let far_node = dsu.len() - 1;
+    for (vi, &(vx, vy)) in vias.iter().enumerate() {
+        if inside(&far, vx, vy) {
+            dsu_union(&mut dsu, nseg + vi, far_node);
+        }
+    }
+    for comp in &board.components {
+        let (co, sn) = (comp.theta.cos(), comp.theta.sin());
+        for pin in &comp.pins {
+            if pin.net != Some(net_id) || pin.unplaced {
+                continue;
+            }
+            let Some(pad) = pin.pad.as_ref().filter(|p| p.drill_mm.is_some()) else { continue };
+            let gx = comp.x + pin.dx * co - pin.dy * sn;
+            let gy = comp.y + pin.dx * sn + pin.dy * co;
+            // A relieved pad's centre sits in the void: look just
+            // outside the pad, where the spokes land.
+            let r = pad.width_mm.max(pad.height_mm) / 2.0 + 0.6;
+            let ring = |poly: &[(f64, f64)]| {
+                (0..8).any(|k| {
+                    let a = k as f64 * std::f64::consts::FRAC_PI_4;
+                    inside(poly, gx + r * a.cos(), gy + r * a.sin())
+                })
+            };
+            if !ring(&far) {
+                continue;
+            }
+            for (pi, poly) in polys.iter().enumerate() {
+                if ring(poly) {
+                    dsu_union(&mut dsu, nseg + nv + pi, far_node);
+                }
+            }
+        }
+    }
+    let main_root = dsu_find(&mut dsu, nseg + nv + main_pi);
+    severed
+        .into_iter()
+        .filter(|&pi| dsu_find(&mut dsu, nseg + nv + pi) != main_root)
         .collect()
 }
 
@@ -10137,6 +10245,7 @@ fn pour_severed_component_stitch(board: &Board, final_routes: &mut Vec<Route>) -
                             )
                         });
                     if far_ok
+                        && !(routing::octo::enabled() && hole_in_surface_pad(board, net_id, x, y))
                         && !final_routes.iter().any(|r| {
                             r.vias.iter().any(|v| {
                                 (v.x - x).hypot(v.y - y)
