@@ -2068,6 +2068,19 @@ pub(crate) fn extend_route(
 /// selection currency: "non-empty route" counts a net with one surviving
 /// branch and 19 stranded pads as routed.
 pub(crate) fn count_connected_sinks(board: &Board, routes: &[Route]) -> usize {
+    count_connected_sinks_with(board, routes, &|_, _, _| false)
+}
+
+/// As `count_connected_sinks`, with a second way for a pour net's pad
+/// to count: `fill_serves(net index, x, y)` says the shipped fill
+/// reaches the pad at that point. Without it a pad fed straight by the
+/// pour, with no track at all, reads as open, and a layout that adds a
+/// track and a via to the same pad outranks it.
+pub(crate) fn count_connected_sinks_with(
+    board: &Board,
+    routes: &[Route],
+    fill_serves: &dyn Fn(usize, f64, f64) -> bool,
+) -> usize {
     let comp_idx: HashMap<ComponentId, usize> = board
         .components
         .iter()
@@ -2086,6 +2099,7 @@ pub(crate) fn count_connected_sinks(board: &Board, routes: &[Route]) -> usize {
         let comps = route_components(route);
         let mut pin_comp: Vec<Option<usize>> = Vec::new();
         let mut pin_thru_plane: Vec<bool> = Vec::new();
+        let mut pin_fill: Vec<bool> = Vec::new();
         for &(comp_id, pin_id) in &net.pins {
             let Some(&ci) = comp_idx.get(&comp_id) else { continue };
             let comp = &board.components[ci];
@@ -2106,6 +2120,7 @@ pub(crate) fn count_connected_sinks(board: &Board, routes: &[Route]) -> usize {
                 && pin.pad.as_ref().and_then(|p| p.drill_mm).is_some()
             {
                 pin_thru_plane.push(true);
+                pin_fill.push(false);
                 pin_comp.push(None);
                 continue;
             }
@@ -2131,6 +2146,26 @@ pub(crate) fn count_connected_sinks(board: &Board, routes: &[Route]) -> usize {
                 ((px - cx).hypot(py - cy) < sg.width_mm / 2.0 + half - 0.001)
                     .then_some(comps[si])
             });
+            if hit.is_none() && net.plane_layer == Some(pin_layer) {
+                let (hx, hy) = match &pin.pad {
+                    Some(p) => (p.width_mm / 2.0, p.height_mm / 2.0),
+                    None => (0.25, 0.25),
+                };
+                let (hx, hy) = if ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2) == 1 {
+                    (hy, hx)
+                } else {
+                    (hx, hy)
+                };
+                let served = [-0.6, -0.3, 0.0, 0.3, 0.6].iter().any(|dx| {
+                    [-0.6, -0.3, 0.0, 0.3, 0.6].iter().any(|dy| fill_serves(ni, px + dx * hx, py + dy * hy))
+                });
+                if served {
+                    pin_fill.push(true);
+                    pin_comp.push(None);
+                    continue;
+                }
+            }
+            pin_fill.push(false);
             pin_comp.push(hit);
         }
         // Component pin-population: a plane net's plane counts as a
@@ -2143,7 +2178,7 @@ pub(crate) fn count_connected_sinks(board: &Board, routes: &[Route]) -> usize {
         }
         let plane_bonus = net.plane_layer.is_some();
         for (k, &c) in pin_comp.iter().enumerate() {
-            if pin_thru_plane[k] {
+            if pin_thru_plane[k] || pin_fill[k] {
                 connected += 1;
                 continue;
             }
@@ -2151,7 +2186,16 @@ pub(crate) fn count_connected_sinks(board: &Board, routes: &[Route]) -> usize {
                 Some(cc) if pop.get(&cc).copied().unwrap_or(0) >= 2 || plane_bonus => {
                     connected += 1;
                 }
-                _ => {}
+                _ => {
+                    if let Some(&(comp_id, pin_id)) = net.pins.get(k) {
+                        if let Some(&ci) = comp_idx.get(&comp_id) {
+                            log::debug!(
+                                "sink count: '{}' pin {:?} of '{}' not counted as connected",
+                                net.name, pin_id, board.components[ci].refdes
+                            );
+                        }
+                    }
+                }
             }
         }
     }
