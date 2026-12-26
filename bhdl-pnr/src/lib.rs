@@ -1756,6 +1756,15 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
         info!("Detailed placement: HPWL {:.1} -> {:.1}mm ({:.1}%)",
             wl0, wl1, (wl0 - wl1) / wl0 * 100.0);
     }
+    if log::log_enabled!(log::Level::Info) {
+        for (a, b) in legalization::residual_pad_overlap_pairs(&board) {
+            info!(
+                "pad overlap after detailed placement: '{}' ({:.2},{:.2}) and '{}' ({:.2},{:.2})",
+                board.components[a].refdes, board.components[a].x, board.components[a].y,
+                board.components[b].refdes, board.components[b].x, board.components[b].y
+            );
+        }
+    }
     // 4.55 Pin-side (BHDL_PNR_PINSIDE=1): each free two-pad part goes
     // beside the pin it serves, pads facing. Rigid block members stay
     // where their block put them.
@@ -1781,6 +1790,15 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
             );
         }
     }
+    if log::log_enabled!(log::Level::Info) {
+        for (a, b) in legalization::residual_pad_overlap_pairs(&board) {
+            info!(
+                "pad overlap after pin-side: '{}' ({:.2},{:.2}) and '{}' ({:.2},{:.2})",
+                board.components[a].refdes, board.components[a].x, board.components[a].y,
+                board.components[b].refdes, board.components[b].x, board.components[b].y
+            );
+        }
+    }
     // 4.6 Alignment (BHDL_PNR_ALIGN=1): free parts join a near
     // neighbour's centre line, so the placement reads as rows and
     // columns. Rigid block members stay where their block put them.
@@ -1797,6 +1815,15 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
                 moved,
                 wl0,
                 placement::analytical::compute_hpwl(&board)
+            );
+        }
+    }
+    if log::log_enabled!(log::Level::Info) {
+        for (a, b) in legalization::residual_pad_overlap_pairs(&board) {
+            info!(
+                "pad overlap after alignment: '{}' ({:.2},{:.2}) and '{}' ({:.2},{:.2})",
+                board.components[a].refdes, board.components[a].x, board.components[a].y,
+                board.components[b].refdes, board.components[b].x, board.components[b].y
             );
         }
     }
@@ -13732,6 +13759,10 @@ fn pour_pin_straps(board: &Board, final_routes: &mut [Route], wanted: &[bool]) -
 struct CertifiedChannel {
     placements: Vec<(usize, f64, f64, f64)>,
     routes: Vec<(NetId, Route)>,
+    /// Pairs of parts whose pads touch in this solve's placement. The
+    /// copies inherit them, and a board that ships one loses to any
+    /// board that ships none.
+    pad_overlaps: usize,
 }
 
 fn solve_channel_miniboard(
@@ -13816,12 +13847,19 @@ fn solve_channel_miniboard_uncached(
                             .sqrt()
                     })
                     .sum();
-                (vias, len, len + vias as f64 * via_mm)
+                // A touching pair is copied into every column: worse
+                // than any amount of track.
+                (vias, len, len + vias as f64 * via_mm + c.pad_overlaps as f64 * 1e6)
             };
             let mut best = first;
             let mut best_cost = cost(&best);
             let first_cost = best_cost;
+            // No clean placement among the usual tries: draw a few more.
+            let tries = if best.pad_overlaps > 0 { tries.max(2) * 2 } else { tries };
             for t in 1..tries {
+                if t >= 4 && best.pad_overlaps == 0 {
+                    break;
+                }
                 let alt_seed = seed
                     .wrapping_add(attempt as u64)
                     .wrapping_add((t as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -13844,8 +13882,8 @@ fn solve_channel_miniboard_uncached(
             }
             if tries > 1 {
                 info!(
-                    "channel mini-solve: best of {tries}: {} via(s) {:.0}mm (first solve {} via(s) {:.0}mm)",
-                    best_cost.0, best_cost.1, first_cost.0, first_cost.1
+                    "channel mini-solve: best of {tries}: {} via(s) {:.0}mm, {} touching pair(s) (first solve {} via(s) {:.0}mm)",
+                    best_cost.0, best_cost.1, best.pad_overlaps, first_cost.0, first_cost.1
                 );
             }
             return Some(best);
@@ -14341,6 +14379,7 @@ fn solve_channel_miniboard_attempt(
         routes.push((n.id, t));
     }
     Some(CertifiedChannel {
+        pad_overlaps: legalization::residual_pad_overlaps(&result.board),
         placements: free_members
             .iter()
             .zip(&free_ids)

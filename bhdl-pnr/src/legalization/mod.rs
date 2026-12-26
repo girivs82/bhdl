@@ -393,9 +393,14 @@ pub(crate) fn pad_bbox(board: &Board, k: usize) -> (f64, f64, f64, f64) {
 /// illegality grades as clearance + mask-bridge violations no
 /// routing quality can buy back).
 pub(crate) fn residual_pad_overlaps(board: &Board) -> usize {
+    residual_pad_overlap_pairs(board).len()
+}
+
+/// The pairs behind `residual_pad_overlaps`.
+pub(crate) fn residual_pad_overlap_pairs(board: &Board) -> Vec<(usize, usize)> {
     let n = board.components.len();
     let pad_clear = board.config.min_spacing_mm;
-    let mut count = 0usize;
+    let mut count = Vec::new();
     for i in 0..n {
         for j in (i + 1)..n {
             if !board.components[i].shares_surface(&board.components[j]) {
@@ -408,7 +413,7 @@ pub(crate) fn residual_pad_overlaps(board: &Board) -> usize {
                 || ay0 >= by1 + pad_clear
                 || by0 >= ay1 + pad_clear)
             {
-                count += 1;
+                count.push((i, j));
             }
         }
     }
