@@ -3164,7 +3164,17 @@ pub fn place_and_route(mut board: Board, config: PnrConfig, seed: u64) -> Result
     // to a legally-sited via. A pad with no legal site within reach
     // stays honestly unconnected.
     {
-        let dropped = plane_drop_pass(&board, &mut final_routes);
+        let mut dropped = plane_drop_pass(&board, &mut final_routes);
+        // Sites clear of the pads come first; a pad that found none
+        // may take a via in the pad as the last resort.
+        if routing::octo::enabled() {
+            let _last_resort = geom::allow_via_in_pad();
+            let more = plane_drop_pass(&board, &mut final_routes);
+            if more > 0 {
+                info!("plane via drops: {more} pad(s) had no site clear of the pad and took a via in it");
+            }
+            dropped += more;
+        }
         if dropped > 0 {
             info!("plane via drops: {} surface pad(s) connected", dropped);
         }
@@ -8555,6 +8565,22 @@ fn island_bridge_pad(
                     cands.push(((vx, vy), rr));
                 }
             }
+            // On the octo path the pad itself is the LAST site tried, as
+            // the note above means it, and a site whose hole would sit
+            // in another pad of the net is passed over: a via in a
+            // surface pad starves the joint of solder (mixer: 8 and 13
+            // such vias on seeds 7 and 123, most from here).
+            let mut cands = cands;
+            if routing::octo::enabled() {
+                let in_pad: Vec<((f64, f64), f64)> = cands
+                    .iter()
+                    .copied()
+                    .filter(|&((x, y), _)| hole_in_surface_pad(board, net_id, x, y))
+                    .collect();
+                cands.retain(|&((x, y), _)| !hole_in_surface_pad(board, net_id, x, y));
+                cands.truncate(11);
+                cands.extend(in_pad.into_iter().filter(|c| c.1 <= 0.01));
+            }
             let far_cands = cands;
             for &((vx, vy), rr) in far_cands.iter().take(12) {
                 let path = if rr <= 0.01 {
@@ -9396,6 +9422,7 @@ fn final_tidy(board: &Board, final_routes: &mut [Route]) {
     // Ground, bias and supply tracks on a pour net are drawn by the same
     // hand and repaired by the same passes; they need the same clean-up
     // (mixer seed 7: 31 short stair corners to 9, 816 segments to 568).
+    vias_off_pads(board, final_routes);
     let pour_too = std::env::var("BHDL_PNR_TIDY_SKIP_POUR").is_err();
     let eligible: Vec<bool> = board
         .nets
@@ -9417,6 +9444,103 @@ fn final_tidy(board: &Board, final_routes: &mut [Route]) {
         Err(e) => log::warn!("final tidy: board could not be read back ({e}); tracks left as drawn"),
     }
     drop_track_loops(board, final_routes);
+}
+
+/// Would a via hole at this point sit in a surface pad of the net?
+fn hole_in_surface_pad(board: &Board, net_id: NetId, x: f64, y: f64) -> bool {
+    let hole_r = board.layer_stack.via.drill_mm / 2.0;
+    board.components.iter().any(|comp| {
+        let (co, sn) = (comp.theta.cos(), comp.theta.sin());
+        let quarter = ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2);
+        comp.pins.iter().filter(|p| !p.unplaced && p.net == Some(net_id)).any(|p| {
+            let Some(pad) = p.pad.as_ref() else { return false };
+            if pad.drill_mm.is_some() {
+                return false;
+            }
+            let (gx, gy) = (comp.x + p.dx * co - p.dy * sn, comp.y + p.dx * sn + p.dy * co);
+            let (hx, hy) = if quarter == 1 {
+                (pad.height_mm / 2.0, pad.width_mm / 2.0)
+            } else {
+                (pad.width_mm / 2.0, pad.height_mm / 2.0)
+            };
+            (x - gx).abs() < hx + hole_r && (y - gy).abs() < hy + hole_r
+        })
+    })
+}
+
+/// A via in a surface pad draws the solder down its hole: the joint is
+/// starved and a small part can stand up on one end. The octo router
+/// never places one, but the grid router that rebuilds a net ripped by a
+/// repair pass does (mixer seed 7: three resistor pads of one channel
+/// output, each with a via in it). A signal net that carries such a via
+/// is routed again by the octo router, the rest of the board held as it
+/// is, and the new copper is taken when it reaches every pin.
+fn vias_off_pads(board: &Board, final_routes: &mut [Route]) {
+    let last = board.layer_stack.layers.len().saturating_sub(1);
+    let hole_r = board.layer_stack.via.drill_mm / 2.0;
+    let mut wanted = vec![false; board.nets.len()];
+    for (ni, net) in board.nets.iter().enumerate() {
+        if net.plane_layer.is_some() || final_routes[ni].vias.is_empty() {
+            continue;
+        }
+        'net: for comp in &board.components {
+            let (co, sn) = (comp.theta.cos(), comp.theta.sin());
+            let quarter = ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2);
+            let _face = match comp.side {
+                BoardSide::Top => 0usize,
+                BoardSide::Bottom => last,
+            };
+            for p in comp.pins.iter().filter(|p| !p.unplaced && p.net == Some(net.id)) {
+                let Some(pad) = p.pad.as_ref() else { continue };
+                if pad.drill_mm.is_some() {
+                    continue;
+                }
+                let (gx, gy) = (comp.x + p.dx * co - p.dy * sn, comp.y + p.dx * sn + p.dy * co);
+                let (hx, hy) = if quarter == 1 {
+                    (pad.height_mm / 2.0, pad.width_mm / 2.0)
+                } else {
+                    (pad.width_mm / 2.0, pad.height_mm / 2.0)
+                };
+                if final_routes[ni]
+                    .vias
+                    .iter()
+                    .any(|v| (v.x - gx).abs() < hx + hole_r && (v.y - gy).abs() < hy + hole_r)
+                {
+                    wanted[ni] = true;
+                    break 'net;
+                }
+            }
+        }
+    }
+    if !wanted.iter().any(|&w| w) {
+        return;
+    }
+    let existing: Vec<Route> = final_routes
+        .iter()
+        .enumerate()
+        .map(|(i, r)| if wanted[i] { Route::empty(r.net_id) } else { r.clone() })
+        .collect();
+    match routing::octo::route_board(board, &existing, &wanted) {
+        Ok(new_routes) => {
+            for (i, r) in new_routes.into_iter().enumerate() {
+                if !wanted[i] {
+                    continue;
+                }
+                if pathfinder::unreached_sink_count(&board.nets[i], board, &r) == 0 {
+                    info!(
+                        "vias off pads: '{}' routed again ({} via(s), was {})",
+                        board.nets[i].name,
+                        r.vias.len(),
+                        final_routes[i].vias.len()
+                    );
+                    final_routes[i] = r;
+                } else {
+                    info!("vias off pads: '{}' could not be routed again whole; left as drawn", board.nets[i].name);
+                }
+            }
+        }
+        Err(e) => log::warn!("vias off pads: board could not be read back ({e}); left as drawn"),
+    }
 }
 
 /// A signal net is a tree: a closed ring of track adds nothing and
@@ -10544,6 +10668,9 @@ fn pour_split_group_join(board: &Board, final_routes: &mut Vec<Route>) -> usize 
 }
 
 fn pour_unserved_pad_route(board: &Board, final_routes: &mut Vec<Route>) -> usize {
+    // The last rung for a pad nothing else reached: a via in the pad is
+    // better than an open pin.
+    let _last_resort = geom::allow_via_in_pad();
     let mut joined = 0usize;
     // Phase 1 is read-only: the fill mirror borrows final_routes, so
     // collect every repair before touching anything.
