@@ -30,6 +30,11 @@ pub fn enabled() -> bool {
     std::env::var("BHDL_PNR_ROUTER").map_or(false, |v| v == "octo")
 }
 
+/// What the router charges for a via, in millimetres of track.
+pub fn via_cost_mm() -> f64 {
+    env_f64("BHDL_PNR_OCTO_VIA_COST").unwrap_or(route::Params::default().via_cost)
+}
+
 fn env_f64(name: &str) -> Option<f64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
@@ -82,6 +87,12 @@ pub fn route_board(board: &Board, existing: &[Route], wanted: &[bool]) -> Result
     params.skip_nets = skip;
     if let Some(v) = env_f64("BHDL_PNR_OCTO_PAD_HALO") {
         params.pad_halo = v;
+    }
+    if let Some(v) = env_f64("BHDL_PNR_OCTO_PAD_HALO_COST") {
+        params.pad_halo_cost = v;
+    }
+    if let Some(v) = env_f64("BHDL_PNR_OCTO_UNDER_PART_COST") {
+        params.under_part_cost = v;
     }
     if let Some(v) = env_f64("BHDL_PNR_OCTO_VIA_COST") {
         params.via_cost = v;

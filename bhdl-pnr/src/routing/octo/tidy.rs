@@ -79,6 +79,13 @@ fn gentle(a: Pt, b: Pt, c: Pt) -> bool {
     dot > 0
 }
 
+/// Sideways slides tried per run when spreading: steps of 0.05 mm, both ways.
+const SPREAD_STEP: Nm = 50_000;
+const SPREAD_STEPS: i64 = 16;
+/// Length a slide may add to the three runs it touches.
+const SPREAD_MAX_EXTRA: Nm = 1_000_000;
+const SPREAD_ROUNDS: usize = 4;
+
 pub struct Tidy {
     pub ix: Index,
     pub wires: Vec<Wire>,
@@ -137,11 +144,11 @@ impl Tidy {
         })
     }
 
-    /// Does this stretch keep the extra room from every pad of another net?
+    /// Does this stretch keep the extra room from every pad and via of another net?
     fn roomy(&self, w: &Wire, pts: &[Pt]) -> bool {
         pts.windows(2).all(|s| {
             let probe = index::probe(Shape::capsule(s[0], s[1], w.width / 2), w.net, 1 << w.layer, Kind::Track, w.clr + self.pad_halo);
-            self.ix.conflict(&probe, 0, |_, it| it.kind != Kind::Pad).is_none()
+            self.ix.conflict(&probe, 0, |_, it| it.kind != Kind::Pad && it.kind != Kind::Via).is_none()
         })
     }
 
@@ -225,6 +232,122 @@ impl Tidy {
             if !any {
                 break;
             }
+        }
+        if self.pad_halo > 0 {
+            let mut moved = 0usize;
+            for _ in 0..SPREAD_ROUNDS {
+                let mut any = false;
+                for wi in 0..self.wires.len() {
+                    if self.spread_wire(wi) {
+                        any = true;
+                        moved += 1;
+                    }
+                }
+                if !any {
+                    break;
+                }
+            }
+            if moved > 0 {
+                log::debug!("tidy: {moved} wire slide(s) for room");
+            }
+        }
+    }
+
+    /// The most extra room (beyond the clearance rule, up to `pad_halo`)
+    /// this stretch keeps from every other net's copper, in quarter steps.
+    fn room(&self, w: &Wire, pts: &[Pt]) -> Nm {
+        for q in (1..=4).rev() {
+            let margin = self.pad_halo * q / 4;
+            let clear = pts.windows(2).all(|s| {
+                let probe = index::probe(Shape::capsule(s[0], s[1], w.width / 2), w.net, 1 << w.layer, Kind::Track, w.clr);
+                self.ix.conflict(&probe, margin, |_, _| false).is_none()
+            });
+            if clear {
+                return margin;
+            }
+        }
+        0
+    }
+
+    /// Slide the inner runs of one wire sideways, each joint moving along
+    /// the run next to it, wherever that buys room: a track pressed
+    /// against a pad moves off it, and the neighbour that held it there
+    /// moves over in its turn. Directions and corners stay as they were.
+    fn spread_wire(&mut self, wi: usize) -> bool {
+        let mut changed = false;
+        let mut i = 1;
+        loop {
+            let w = self.wires[wi].clone();
+            let n = w.pts.len();
+            if i + 2 >= n {
+                return changed;
+            }
+            let (a, b, c, d) = (w.pts[i - 1], w.pts[i], w.pts[i + 1], w.pts[i + 2]);
+            let old = [a, b, c, d];
+            // Judged on the run that slides. Two tracks side by side
+            // round a corner are tight on every run at once, so a
+            // measure over all three runs never improved and neither
+            // track moved (mixer seed 7: ground pressed on a capacitor
+            // pad under the mix bus, open board above both).
+            let have = self.room(&w, &[b, c]);
+            let (side_ab, side_cd) = (self.room(&w, &[a, b]), self.room(&w, &[c, d]));
+            let mut best: Option<(Nm, i64, [Pt; 4])> = None;
+            if have < self.pad_halo {
+                let unit = |p: Pt, q: Pt| Pt::new((q.x - p.x).signum(), (q.y - p.y).signum());
+                let exact = |p: Pt, q: Pt| {
+                    let (dx, dy) = ((q.x - p.x).abs(), (q.y - p.y).abs());
+                    dx == 0 || dy == 0 || dx == dy
+                };
+                let cross = |p: Pt, q: Pt| p.x as i128 * q.y as i128 - p.y as i128 * q.x as i128;
+                let dot = |p: Pt, q: Pt| p.x as i128 * q.x as i128 + p.y as i128 * q.y as i128;
+                if exact(a, b) && exact(b, c) && exact(c, d) {
+                    let (e_ab, u, e_cd) = (unit(a, b), unit(b, c), unit(c, d));
+                    let den = cross(e_cd, u);
+                    if cross(e_ab, u) != 0 && den != 0 {
+                        let old_len = path_len(&old);
+                        for k in (1..=SPREAD_STEPS).flat_map(|k| [k, -k]) {
+                            let b2 = Pt::new(b.x + k * SPREAD_STEP * e_ab.x, b.y + k * SPREAD_STEP * e_ab.y);
+                            let num = -cross(Pt::new(c.x - b2.x, c.y - b2.y), u);
+                            if num % den != 0 {
+                                continue;
+                            }
+                            let m = (num / den) as Nm;
+                            let c2 = Pt::new(c.x + m * e_cd.x, c.y + m * e_cd.y);
+                            // Every run keeps its direction and some length.
+                            if dot(Pt::new(b2.x - a.x, b2.y - a.y), e_ab) <= 0
+                                || dot(Pt::new(d.x - c2.x, d.y - c2.y), e_cd) <= 0
+                                || dot(Pt::new(c2.x - b2.x, c2.y - b2.y), u) <= 0
+                            {
+                                continue;
+                            }
+                            let cand = [a, b2, c2, d];
+                            if path_len(&cand) > old_len + SPREAD_MAX_EXTRA as f64 || !self.legal(&w, &cand) {
+                                continue;
+                            }
+                            let got = self.room(&w, &[b2, c2]);
+                            if self.room(&w, &[a, b2]) < side_ab || self.room(&w, &[c2, d]) < side_cd {
+                                continue;
+                            }
+                            if got > have && best.map_or(true, |(g, bk, _)| got > g || (got == g && k.abs() < bk.abs())) {
+                                best = Some((got, k, cand));
+                            }
+                        }
+                    }
+                }
+            }
+            match best {
+                Some((_, _, cand)) => {
+                    for id in std::mem::take(&mut self.wires[wi].items) {
+                        self.ix.remove(id);
+                    }
+                    self.wires[wi].pts[i] = cand[1];
+                    self.wires[wi].pts[i + 1] = cand[2];
+                    self.index_wire(wi);
+                    changed = true;
+                }
+                None => {}
+            }
+            i += 1;
         }
     }
 

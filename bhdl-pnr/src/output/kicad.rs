@@ -474,6 +474,21 @@ pub fn export_kicad_pcb_with_fills(
                     )
                 }
             };
+            // A piece of a signal-layer region pour that joins nothing
+            // the net's tracks have not joined already is only an
+            // outline and a patch of copper for the eye to trip over
+            // (mixer: a 3 mm square beside every op-amp, holding one
+            // via and the pad its own track already reaches).
+            // The same holds for an island of a whole-layer pour cut off
+            // around a single drilled pad: KiCad reports its spokes as
+            // "connected to isolated island" (mixer seed 7, C4).
+            let polys = if crate::routing::octo::enabled()
+                && std::env::var("BHDL_PNR_KEEP_IDLE_FILL").is_err()
+            {
+                drop_idle_pieces(board, net.id, plane_layer, polys, routes.get(ni))
+            } else {
+                polys
+            };
             // EXACT starved accounting on the emitted outlines: any
             // pad KiCad would flag (<2 spokes counting its tracks)
             // becomes SOLID on the next fixpoint pass.
@@ -706,6 +721,15 @@ pub fn export_kicad_pcb_with_fills(
                                 None,
                                 None,
                             ),
+                        };
+                        // An island of this face's fill that joins
+                        // nothing new (see `drop_idle_pieces`).
+                        let polys2 = if crate::routing::octo::enabled()
+                            && std::env::var("BHDL_PNR_KEEP_IDLE_FILL").is_err()
+                        {
+                            drop_idle_pieces(board, net.id, other, polys2, routes.get(ni))
+                        } else {
+                            polys2
                         };
                         if !polys2.is_empty() {
                             for d in kicad_starved_pads(
@@ -2551,6 +2575,197 @@ fn punch_interior_rings(poly: &mut Vec<(f64, f64)>, rings: Vec<RingKind>) {
 /// inside the contour and the other landing in fill counts as a
 /// spoke. Starved iff 0 < spokes+track_spokes < 2. Returns starving
 /// pad centers for the SOLID fixpoint.
+/// Fill pieces of one pour that do electrical work. A piece is idle
+/// when every pad, via and track of the net that it touches (judged
+/// generously, so that doubt keeps the piece) already hangs together
+/// through tracks and vias alone; removing it changes no connection.
+pub(crate) fn drop_idle_pieces(
+    board: &Board,
+    net_id: NetId,
+    layer: usize,
+    polys: Vec<Vec<(f64, f64)>>,
+    route: Option<&Route>,
+) -> Vec<Vec<(f64, f64)>> {
+    const TOUCH: f64 = 0.01;
+    // Generous reach around a pad or via: relief gap plus spoke slack.
+    const REACH: f64 = 0.7;
+    let Some(route) = route else { return polys };
+    if polys.is_empty() {
+        return polys;
+    }
+    let n_layers = board.layer_stack.layers.len();
+    // Elements: pads, then vias, then segments.
+    struct PadEl {
+        x: f64,
+        y: f64,
+        hw: f64,
+        hh: f64,
+        layer: Option<usize>, // None = drilled, every layer
+    }
+    let mut pads: Vec<PadEl> = Vec::new();
+    for comp in &board.components {
+        let (co, sn) = (comp.theta.cos(), comp.theta.sin());
+        let quarter = ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(2) == 1;
+        for pin in &comp.pins {
+            if pin.net != Some(net_id) || pin.unplaced {
+                continue;
+            }
+            let Some(pad) = &pin.pad else { continue };
+            let (mut hw, mut hh) = (pad.width_mm / 2.0, pad.height_mm / 2.0);
+            if quarter {
+                std::mem::swap(&mut hw, &mut hh);
+            } else if (comp.theta / std::f64::consts::FRAC_PI_2).fract().abs() > 1e-6 {
+                hw = hw.max(hh);
+                hh = hw;
+            }
+            let pl = if pad.drill_mm.is_some() {
+                None
+            } else if comp.side == BoardSide::Top || n_layers < 2 {
+                Some(0)
+            } else {
+                Some(n_layers - 1)
+            };
+            pads.push(PadEl {
+                x: comp.x + pin.dx * co - pin.dy * sn,
+                y: comp.y + pin.dx * sn + pin.dy * co,
+                hw,
+                hh,
+                layer: pl,
+            });
+        }
+    }
+    let np = pads.len();
+    let nv = route.vias.len();
+    let ns = route.segments.len();
+    let mut uf: Vec<usize> = (0..np + nv + ns).collect();
+    fn find(uf: &mut [usize], mut a: usize) -> usize {
+        while uf[a] != a {
+            uf[a] = uf[uf[a]];
+            a = uf[a];
+        }
+        a
+    }
+    let mut join = |uf: &mut Vec<usize>, a: usize, b: usize| {
+        let (ra, rb) = (find(uf, a), find(uf, b));
+        if ra != rb {
+            uf[ra] = rb;
+        }
+    };
+    let via_r = board.layer_stack.via.pad_mm / 2.0;
+    for (si, sg) in route.segments.iter().enumerate() {
+        let me = np + nv + si;
+        for end in [sg.start, sg.end] {
+            for (pi, p) in pads.iter().enumerate() {
+                if p.layer.map_or(true, |l| l == sg.layer)
+                    && (end.0 - p.x).abs() <= p.hw + TOUCH
+                    && (end.1 - p.y).abs() <= p.hh + TOUCH
+                {
+                    join(&mut uf, me, pi);
+                }
+            }
+            for (vi, v) in route.vias.iter().enumerate() {
+                let (lo, hi) = (v.from_layer.min(v.to_layer), v.from_layer.max(v.to_layer));
+                if sg.layer >= lo && sg.layer <= hi && (end.0 - v.x).hypot(end.1 - v.y) <= via_r {
+                    join(&mut uf, me, np + vi);
+                }
+            }
+            for (sj, o) in route.segments.iter().enumerate() {
+                if sj != si
+                    && o.layer == sg.layer
+                    && crate::geom::point_segment_dist(end, o.start, o.end) <= TOUCH
+                {
+                    join(&mut uf, me, np + nv + sj);
+                }
+            }
+        }
+    }
+    for (vi, v) in route.vias.iter().enumerate() {
+        for (pi, p) in pads.iter().enumerate() {
+            if (v.x - p.x).abs() <= p.hw && (v.y - p.y).abs() <= p.hh {
+                join(&mut uf, np + vi, pi);
+            }
+        }
+    }
+    let ring = |x: f64, y: f64, rx: f64, ry: f64| -> [(f64, f64); 9] {
+        [
+            (x, y),
+            (x - rx, y),
+            (x + rx, y),
+            (x, y - ry),
+            (x, y + ry),
+            (x - rx, y - ry),
+            (x + rx, y - ry),
+            (x - rx, y + ry),
+            (x + rx, y + ry),
+        ]
+    };
+    let before = polys.len();
+    let kept: Vec<Vec<(f64, f64)>> = polys
+        .into_iter()
+        .filter(|poly| {
+            let inside = |q: (f64, f64)| point_in_poly(poly, q.0, q.1);
+            let (bx0, by0, bx1, by1) = poly.iter().fold(
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+                |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)),
+            );
+            let near_box = |x: f64, y: f64, r: f64| x >= bx0 - r && x <= bx1 + r && y >= by0 - r && y <= by1 + r;
+            let mut roots: Vec<usize> = Vec::new();
+            let mut touch = |uf: &mut Vec<usize>, el: usize| {
+                let r = find(uf, el);
+                if !roots.contains(&r) {
+                    roots.push(r);
+                }
+            };
+            for (pi, p) in pads.iter().enumerate() {
+                if p.layer.map_or(false, |l| l != layer) || !near_box(p.x, p.y, p.hw.max(p.hh) + REACH) {
+                    continue;
+                }
+                if ring(p.x, p.y, p.hw + REACH, p.hh + REACH).iter().any(|&q| inside(q))
+                    || poly.iter().any(|v| (v.0 - p.x).abs() <= p.hw + REACH && (v.1 - p.y).abs() <= p.hh + REACH)
+                {
+                    touch(&mut uf, pi);
+                }
+            }
+            for (vi, v) in route.vias.iter().enumerate() {
+                let (lo, hi) = (v.from_layer.min(v.to_layer), v.from_layer.max(v.to_layer));
+                if layer < lo || layer > hi || !near_box(v.x, v.y, via_r + REACH) {
+                    continue;
+                }
+                if ring(v.x, v.y, via_r + REACH, via_r + REACH).iter().any(|&q| inside(q))
+                    || poly.iter().any(|p| (p.0 - v.x).hypot(p.1 - v.y) <= via_r + REACH)
+                {
+                    touch(&mut uf, np + vi);
+                }
+            }
+            for (si, sg) in route.segments.iter().enumerate() {
+                if sg.layer != layer {
+                    continue;
+                }
+                let len = sg.length();
+                let steps = (len / 0.2).ceil().max(1.0) as usize;
+                let hit = (0..=steps).any(|k| {
+                    let t = k as f64 / steps as f64;
+                    let q = (sg.start.0 + t * (sg.end.0 - sg.start.0), sg.start.1 + t * (sg.end.1 - sg.start.1));
+                    near_box(q.0, q.1, 0.3)
+                        && (inside(q) || poly.iter().any(|p| (p.0 - q.0).hypot(p.1 - q.1) <= sg.width_mm / 2.0 + 0.3))
+                });
+                if hit {
+                    touch(&mut uf, np + nv + si);
+                }
+            }
+            roots.len() >= 2
+        })
+        .collect();
+    if kept.len() != before {
+        log::info!(
+            "pour fill: {} idle piece(s) of net {:?} dropped (their pads and vias are already joined by tracks)",
+            before - kept.len(),
+            net_id
+        );
+    }
+    kept
+}
+
 #[allow(clippy::too_many_arguments)]
 fn kicad_starved_pads(
     board: &Board,

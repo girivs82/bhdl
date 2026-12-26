@@ -184,6 +184,9 @@ enum Item {
 /// Bucketed spatial index over a board's copper: exact-geometry
 /// clearance queries in ~O(items near the candidate).
 pub struct ClearanceIndex {
+    /// Surface pads of the net the index was built for (left out of
+    /// `items` as legal contact): centre and half extents.
+    own_smd: Vec<(f64, f64, f64, f64)>,
     cell: f64,
     cols: usize,
     rows: usize,
@@ -240,6 +243,7 @@ impl ClearanceIndex {
         let cols = ((bw / cell).ceil() as usize).max(1);
         let rows = ((bh / cell).ceil() as usize).max(1);
         let mut idx = ClearanceIndex {
+            own_smd: Vec::new(),
             cell,
             cols,
             rows,
@@ -351,6 +355,23 @@ impl ClearanceIndex {
                 if same_net
                     && pin.pad.as_ref().and_then(|p| p.drill_mm).is_none()
                 {
+                    // Kept aside for one question only: would a via
+                    // hole sit in this pad?
+                    if let Some(pad) = pin.pad.as_ref() {
+                        let quarter = ((comp.theta / std::f64::consts::FRAC_PI_2).round() as i64)
+                            .rem_euclid(2);
+                        let (hx, hy) = if quarter == 1 {
+                            (pad.height_mm / 2.0, pad.width_mm / 2.0)
+                        } else {
+                            (pad.width_mm / 2.0, pad.height_mm / 2.0)
+                        };
+                        idx.own_smd.push((
+                            comp.x + pin.dx * cos_t - pin.dy * sin_t,
+                            comp.y + pin.dx * sin_t + pin.dy * cos_t,
+                            hx,
+                            hy,
+                        ));
+                    }
                     continue;
                 }
                 let gx = comp.x + pin.dx * cos_t - pin.dy * sin_t;
@@ -1189,6 +1210,32 @@ use crate::det::HashMap;
     Some(out)
 }
 
+thread_local! {
+    static VIA_IN_PAD_OK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While one of these is alive on this thread, `via_conflict` accepts a
+/// via in a surface pad of its own net again (last-resort repairs).
+pub struct ViaInPadOk;
+
+pub fn allow_via_in_pad() -> ViaInPadOk {
+    VIA_IN_PAD_OK.with(|c| c.set(c.get() + 1));
+    ViaInPadOk
+}
+
+impl Drop for ViaInPadOk {
+    fn drop(&mut self) {
+        VIA_IN_PAD_OK.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+fn via_in_pad_refused() -> bool {
+    static OCTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OCTO.get_or_init(|| {
+        crate::routing::octo::enabled() && std::env::var("BHDL_PNR_ALLOW_VIA_IN_PAD").is_err()
+    }) && VIA_IN_PAD_OK.with(|c| c.get() == 0)
+}
+
 impl ClearanceIndex {
     /// Exact legality of a NEW via barrel at (x, y) with pad radius
     /// `r` for `net`: the barrel is copper on EVERY layer (any
@@ -1215,6 +1262,14 @@ impl ClearanceIndex {
             let ny = y.clamp(cy0, cy1);
             if (x - nx).hypot(y - ny) < self.edge_clearance + r - EPS {
                 return Some(Conflict::Cutout);
+            }
+        }
+        if !self.own_smd.is_empty() && via_in_pad_refused() {
+            let h = self.via_drill / 2.0;
+            for &(cx, cy, hx, hy) in &self.own_smd {
+                if (x - cx).abs() < hx + h && (y - cy).abs() < hy + h {
+                    return Some(Conflict::Pad { net: Some(net), at: (cx, cy) });
+                }
             }
         }
         // Foreign plane fills: the punch (barrel + zone clearance +
@@ -1310,6 +1365,18 @@ impl ClearanceIndex {
                                 return Some(Conflict::Pad { net: *n, at: (*cx, *cy) });
                             }
                             if n.is_some() && *n == Some(net) {
+                                // A hole in a surface pad of its own net
+                                // is legal copper but a poor joint: the
+                                // solder runs down the hole. Refused on
+                                // the octo path, except where a caller
+                                // asks for it as a last resort.
+                                if *drill_r == 0.0
+                                    && via_in_pad_refused()
+                                    && (x - cx).abs() < hx + self.via_drill / 2.0
+                                    && (y - cy).abs() < hy + self.via_drill / 2.0
+                                {
+                                    return Some(Conflict::Pad { net: *n, at: (*cx, *cy) });
+                                }
                                 continue;
                             }
                             // Barrel touches every layer: any foreign pad
