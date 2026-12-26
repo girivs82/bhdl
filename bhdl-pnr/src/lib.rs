@@ -10827,9 +10827,20 @@ fn pour_split_group_join(board: &Board, final_routes: &mut Vec<Route>) -> usize 
 }
 
 fn pour_unserved_pad_route(board: &Board, final_routes: &mut Vec<Route>) -> usize {
-    // The last rung for a pad nothing else reached: a via in the pad is
-    // better than an open pin.
+    // Every rung first with vias kept off pads. Only a pad still open
+    // after that may take a via in the pad: better than an open pin,
+    // but it must not win over a legal spot beside the pad just
+    // because it is the nearest (mixer seed 7: three channel
+    // capacitors got a ground via in the pad with free board beside).
+    let first = pour_unserved_pad_route_pass(board, final_routes);
+    if !geom::via_in_pad_refused() {
+        return first;
+    }
     let _last_resort = geom::allow_via_in_pad();
+    first + pour_unserved_pad_route_pass(board, final_routes)
+}
+
+fn pour_unserved_pad_route_pass(board: &Board, final_routes: &mut Vec<Route>) -> usize {
     let mut joined = 0usize;
     // Phase 1 is read-only: the fill mirror borrows final_routes, so
     // collect every repair before touching anything.
