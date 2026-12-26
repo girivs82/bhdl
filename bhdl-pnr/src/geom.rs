@@ -1229,7 +1229,7 @@ impl Drop for ViaInPadOk {
     }
 }
 
-fn via_in_pad_refused() -> bool {
+pub(crate) fn via_in_pad_refused() -> bool {
     static OCTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OCTO.get_or_init(|| {
         crate::routing::octo::enabled() && std::env::var("BHDL_PNR_ALLOW_VIA_IN_PAD").is_err()
