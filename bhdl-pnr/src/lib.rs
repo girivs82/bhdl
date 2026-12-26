@@ -230,16 +230,23 @@ fn run_tiers_speculative(
     if trials == 0 || ntier == 0 {
         return (0..ntier).map(|_| Vec::new()).collect();
     }
+    let total = ntier * trials;
+    // Speculation pays only when the fallback tiers ride on cores the
+    // first tier leaves idle. On a machine with fewer cores than jobs
+    // they would queue behind it and run even when the first tier is
+    // already perfect (mixer on 4 cores: 15 solves where 3 decide).
+    // There the first tier runs alone and the caller computes a
+    // fallback tier when it reaches for one: same results, in order.
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     if trials == 1
+        || cores < total
         || std::env::var("BHDL_PNR_SERIAL_TRIALS").is_ok()
         || std::env::var("BHDL_PNR_NO_SPECULATION").is_ok()
     {
-        return preps
-            .iter()
-            .map(|p| run_tier_trials(board, config, trials, base_seed, *p))
-            .collect();
+        let mut out: Vec<Vec<Result<PnrResult>>> = (0..ntier).map(|_| Vec::new()).collect();
+        out[0] = run_tier_trials(board, config, trials, base_seed, preps[0]);
+        return out;
     }
-    let total = ntier * trials;
     let cap = std::env::var("BHDL_PNR_MAX_TRIAL_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -397,8 +404,12 @@ pub fn place_and_route_best_of(
             || !b.drc_violations.is_empty()
             || legalization::residual_pad_overlaps(&b.board) > 0
     });
-    if best_imperfect {
-        let tier = std::mem::take(&mut spec[1]);
+    if best_imperfect && std::env::var("BHDL_PNR_FIRST_TIER_ONLY").is_err() {
+        let tier = if spec[1].is_empty() {
+            run_tier_trials(&board, &config, trials, base_seed, p_si)
+        } else {
+            std::mem::take(&mut spec[1])
+        };
         for (trial, result) in tier.into_iter().enumerate() {
             info!("=== SI-cost trial {}/{} ===", trial + 1, trials);
             let result = result?;
@@ -449,8 +460,12 @@ pub fn place_and_route_best_of(
             || !b.drc_violations.is_empty()
             || legalization::residual_pad_overlaps(&b.board) > 0
     });
-    if still_imperfect {
-        let tier = std::mem::take(&mut spec[2]);
+    if still_imperfect && std::env::var("BHDL_PNR_FIRST_TIER_ONLY").is_err() {
+        let tier = if spec[2].is_empty() {
+            run_tier_trials(&board, &config, trials, base_seed, p_fan)
+        } else {
+            std::mem::take(&mut spec[2])
+        };
         for (trial, result) in tier.into_iter().enumerate() {
             info!("=== Fanout-first trial {}/{} ===", trial + 1, trials);
             let result = result?;
@@ -504,8 +519,12 @@ pub fn place_and_route_best_of(
             || !b.drc_violations.is_empty()
             || legalization::residual_pad_overlaps(&b.board) > 0
     });
-    if still_imperfect2 {
-        let tier = std::mem::take(&mut spec[3]);
+    if still_imperfect2 && std::env::var("BHDL_PNR_FIRST_TIER_ONLY").is_err() {
+        let tier = if spec[3].is_empty() {
+            run_tier_trials(&board, &config, trials, base_seed, p_amp)
+        } else {
+            std::mem::take(&mut spec[3])
+        };
         for (trial, result) in tier.into_iter().enumerate() {
             info!("=== Cheap-amputation trial {}/{} ===", trial + 1, trials);
             let result = result?;
@@ -563,8 +582,12 @@ pub fn place_and_route_best_of(
             || !b.drc_violations.is_empty()
             || legalization::residual_pad_overlaps(&b.board) > 0
     });
-    if pre_escape_imperfect {
-        let tier = std::mem::take(&mut spec[4]);
+    if pre_escape_imperfect && std::env::var("BHDL_PNR_FIRST_TIER_ONLY").is_err() {
+        let tier = if spec[4].is_empty() {
+            run_tier_trials(&board, &config, trials, base_seed, p_esc)
+        } else {
+            std::mem::take(&mut spec[4])
+        };
         for (trial, result) in tier.into_iter().enumerate() {
             info!("=== Escape-demand trial {}/{} ===", trial + 1, trials);
             let result = result?;
