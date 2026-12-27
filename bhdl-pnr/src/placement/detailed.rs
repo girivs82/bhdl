@@ -57,6 +57,13 @@ fn connection_centroid(board: &Board, k: usize) -> Option<(f64, f64)> {
 }
 
 pub(crate) fn is_legal(board: &Board, k: usize) -> bool {
+    is_legal_among(board, k, &[])
+}
+
+/// [`is_legal`], with the parts flagged in `skip` left out of the overlap
+/// test: parts that will be seated again around `k` and so do not hold a
+/// place against it.
+pub(crate) fn is_legal_among(board: &Board, k: usize, skip: &[bool]) -> bool {
     let ec = board.config.edge_clearance_mm;
     let bw = board.config.outline.width();
     let bh = board.config.outline.height();
@@ -120,7 +127,10 @@ pub(crate) fn is_legal(board: &Board, k: usize) -> bool {
         }
     }
     for (j, other) in board.components.iter().enumerate() {
-        if j == k || !board.components[k].shares_surface(other) {
+        if j == k
+            || skip.get(j).copied().unwrap_or(false)
+            || !board.components[k].shares_surface(other)
+        {
             continue;
         }
         let (cxj, cyj, hwj, hhj) = other.envelope();

@@ -14,7 +14,6 @@
 //! pin of its net. The best legal position is taken when it is better than
 //! the present one. Nothing else moves, so the placement stays legal.
 
-use super::detailed::is_legal as seat_legal;
 use crate::det::HashMap;
 use crate::types::{Board, ComponentId, NetId};
 
@@ -357,13 +356,25 @@ pub fn place(board: &mut Board, movable: &[bool]) -> usize {
 /// a layout with 27 vias lost to one with 45 on four such pairs made
 /// here).
 fn is_legal(board: &Board, k: usize) -> bool {
-    if !seat_legal(board, k) {
+    is_legal_among(board, k, &[])
+}
+
+/// A seat for a chip: the small free parts (`skip`) do not hold a place
+/// against it, they are seated again around it afterwards. Counting them
+/// left no room beside a processor for its own crystal (Arduino Uno: the
+/// decoupling capacitors filled every side, the crystal stayed 16 to
+/// 38 mm away).
+fn is_legal_among(board: &Board, k: usize, skip: &[bool]) -> bool {
+    if !super::detailed::is_legal_among(board, k, skip) {
         return false;
     }
     let pad_clear = board.config.min_spacing_mm;
     let (ax0, ay0, ax1, ay1) = crate::legalization::pad_bbox(board, k);
     (0..board.components.len()).all(|j| {
-        if j == k || !board.components[k].shares_surface(&board.components[j]) {
+        if j == k
+            || skip.get(j).copied().unwrap_or(false)
+            || !board.components[k].shares_surface(&board.components[j])
+        {
             return true;
         }
         let (bx0, by0, bx1, by1) = crate::legalization::pad_bbox(board, j);
@@ -518,7 +529,6 @@ pub fn place_hubs(board: &mut Board, movable: &[bool]) -> usize {
     let mut hubs: Vec<usize> = (0..n).filter(|&k| is_movable(k) && placed_pins(k) >= 3).collect();
     hubs.sort_by_key(|&k| (std::cmp::Reverse(placed_pins(k)), k));
     let (bw, bh) = (board.config.outline.width(), board.config.outline.height());
-    let pin_count: Vec<usize> = (0..n).map(|k| placed_pins(k)).collect();
 
     let mut moves = 0usize;
     for &k in &hubs {
@@ -601,7 +611,16 @@ pub fn place_hubs(board: &mut Board, movable: &[bool]) -> usize {
             }
         }
         // Judged on too few of its pins, a part would be moved blind.
-        if pins.is_empty() || 2 * pins.len() < pin_count[k] {
+        // Only pads on a net count: a crystal's or a connector's unused
+        // pads lead nowhere and say nothing (Arduino Uno: the crystal has
+        // three connected pads of eight, was never judged, and stayed
+        // 38 mm from its processor).
+        let connected = board.components[k].pins.iter().filter(|p| !p.unplaced && p.net.is_some()).count();
+        if pins.is_empty() || 2 * pins.len() < connected {
+            log::debug!(
+                "hub '{}' not judged: {} of {} connected pin(s) lead somewhere",
+                board.components[k].refdes, pins.len(), connected
+            );
             continue;
         }
         let score = |x: f64, y: f64, theta: f64| -> f64 {
@@ -621,6 +640,10 @@ pub fn place_hubs(board: &mut Board, movable: &[bool]) -> usize {
             (c.x, c.y, c.theta)
         };
         let base = if is_legal(board, k) { score(x0, y0, t0) } else { f64::INFINITY };
+        log::debug!(
+            "hub '{}' stands at ({x0:.1},{y0:.1}), reach {base:.1} mm over {} of {connected} pin(s)",
+            board.components[k].refdes, pins.len()
+        );
         let mut best: Option<(f64, f64, f64, f64)> = None;
         let mut cands: Vec<(f64, f64, f64, f64)> = Vec::new();
         // Spots close by with about the same reach: the part stays in its
@@ -660,7 +683,8 @@ pub fn place_hubs(board: &mut Board, movable: &[bool]) -> usize {
                     c.x = x;
                     c.y = y;
                     c.theta = theta;
-                    if is_legal(board, k) && iron_room(board, k, &small) {
+                    // A far better spot may be one its small parts hold now.
+                    if is_legal_among(board, k, &small) && iron_room(board, k, &small) {
                         let at = cands.partition_point(|b| b.0 <= s);
                         cands.insert(at, (s, x, y, theta));
                         cands.truncate(HUB_SHORTLIST);
