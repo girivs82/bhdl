@@ -261,8 +261,12 @@ impl ClearanceIndex {
             cutouts: board.config.cutouts.clone(),
             spacing: board.config.min_spacing_mm,
             via_drill: board.layer_stack.via.drill_mm,
+            // The octo path ships straight and 45-degree track only: the
+            // repair shapes must keep to it too (Arduino Uno: 13 inner-
+            // layer legs at arbitrary angles from direct joins).
             ortho: board.config.route_bias.is_some()
-                || board.config.design_track_width_mm.is_some(),
+                || board.config.design_track_width_mm.is_some()
+                || crate::routing::octo::enabled(),
             plane_zones: board
                 .nets
                 .iter()

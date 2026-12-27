@@ -81,21 +81,84 @@ fn measured_noise_mv(result: &PnrResult) -> Option<f64> {
     Some(total)
 }
 
-/// Track length plus the router's via price per via, over the routes a
-/// trial ships: the cost the octo router itself minimises.
+/// What a crossing between tracks of two nets, and a right-angle corner
+/// with a leg under [`SHORT_LEG_MM`], each weigh in a trial's shipped
+/// cost, in mm of track. A reviewer reads both as disorder: ten
+/// millimetres of extra track is a fair trade for either.
+const LOOK_CROSSING_MM: f64 = 10.0;
+const LOOK_SHORT_CORNER_MM: f64 = 10.0;
+const SHORT_LEG_MM: f64 = 0.75;
+
+/// Crossings between tracks of different nets (any layers, as the eye
+/// sees the board) and short-leg right-angle corners in a trial's routes.
+fn shipped_look_counts(routes: &[Route]) -> (usize, usize) {
+    // (x1, y1, x2, y2, net index)
+    let mut segs: Vec<(f64, f64, f64, f64, usize)> = Vec::new();
+    let mut corners = 0usize;
+    for (ni, r) in routes.iter().enumerate() {
+        let mut joints: std::collections::HashMap<(i64, i64, usize), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (si, s) in r.segments.iter().enumerate() {
+            segs.push((s.start.0, s.start.1, s.end.0, s.end.1, ni));
+            for p in [s.start, s.end] {
+                let key = ((p.0 * 1000.0).round() as i64, (p.1 * 1000.0).round() as i64, s.layer);
+                joints.entry(key).or_default().push(si);
+            }
+        }
+        for v in joints.values() {
+            if v.len() != 2 {
+                continue;
+            }
+            let (a, b) = (&r.segments[v[0]], &r.segments[v[1]]);
+            let (la, lb) = (a.length(), b.length());
+            if la.min(lb) >= SHORT_LEG_MM || la < 1e-6 || lb < 1e-6 {
+                continue;
+            }
+            let dot = ((a.end.0 - a.start.0) * (b.end.0 - b.start.0)
+                + (a.end.1 - a.start.1) * (b.end.1 - b.start.1))
+                / (la * lb);
+            // Within 10 degrees of a right angle.
+            if dot.abs() < 0.17 {
+                corners += 1;
+            }
+        }
+    }
+    segs.sort_by(|a, b| a.0.min(a.2).total_cmp(&b.0.min(b.2)));
+    let side = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+        (c.1 - a.1) * (b.0 - a.0) - (b.1 - a.1) * (c.0 - a.0)
+    };
+    let mut crossings = 0usize;
+    for (i, p) in segs.iter().enumerate() {
+        let p_max = p.0.max(p.2);
+        let (a, b) = ((p.0, p.1), (p.2, p.3));
+        for q in &segs[i + 1..] {
+            if q.0.min(q.2) > p_max {
+                break;
+            }
+            if q.4 == p.4 {
+                continue;
+            }
+            let (c, d) = ((q.0, q.1), (q.2, q.3));
+            if side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0 {
+                crossings += 1;
+            }
+        }
+    }
+    (crossings, corners)
+}
+
+/// The cost a trial ships, in mm of track: track length and the router's
+/// via price per via (what the octo router itself minimises), plus the
+/// look of the board (crossings and short-leg corners).
 fn shipped_copper_cost(result: &PnrResult) -> f64 {
     let via = routing::octo::via_cost_mm();
-    result
+    let copper: f64 = result
         .routes
         .iter()
-        .map(|r| {
-            r.segments
-                .iter()
-                .map(|s| s.length())
-                .sum::<f64>()
-                + via * r.vias.len() as f64
-        })
-        .sum()
+        .map(|r| r.segments.iter().map(|s| s.length()).sum::<f64>() + via * r.vias.len() as f64)
+        .sum();
+    let (crossings, corners) = shipped_look_counts(&result.routes);
+    copper + LOOK_CROSSING_MM * crossings as f64 + LOOK_SHORT_CORNER_MM * corners as f64
 }
 
 /// Trial dominance: legality first (residual pad overlaps), then
@@ -17833,16 +17896,45 @@ fn plane_via_drops(
                     None
                 };
             let (stub_segs, vx, vy) = match (placed_at, routed) {
-                (Some((vx, vy)), _) => (
-                    vec![RouteSegment {
-                        layer: stub_layer,
-                        start: (px, py),
-                        end: (vx, vy),
-                        width_mm: share,
-                    }],
-                    vx,
-                    vy,
-                ),
+                (Some((vx, vy)), _) => {
+                    // A site found around the pad's projection into a
+                    // split region lies at any angle from the pad: draw
+                    // the stub as a 45-degree leg and a straight one
+                    // where both are clear (octo path; Arduino Uno: two
+                    // off-angle supply stubs).
+                    let (dx, dy) = (vx - px, vy - py);
+                    let (adx, ady) = (dx.abs(), dy.abs());
+                    let d = adx.min(ady);
+                    let bent = (routing::octo::enabled() && d > 1e-6 && (adx - ady).abs() > 1e-6)
+                        .then(|| {
+                            [
+                                (px + d * dx.signum(), py + d * dy.signum()),
+                                (vx - d * dx.signum(), vy - d * dy.signum()),
+                            ]
+                            .into_iter()
+                            .find(|&c| {
+                                cidx.first_conflict((px, py), c, share, stub_layer, net.id).is_none()
+                                    && cidx.first_conflict(c, (vx, vy), share, stub_layer, net.id).is_none()
+                            })
+                        })
+                        .flatten();
+                    let pts: Vec<(f64, f64)> = match bent {
+                        Some(c) => vec![(px, py), c, (vx, vy)],
+                        None => vec![(px, py), (vx, vy)],
+                    };
+                    (
+                        pts.windows(2)
+                            .map(|w| RouteSegment {
+                                layer: stub_layer,
+                                start: w[0],
+                                end: w[1],
+                                width_mm: share,
+                            })
+                            .collect(),
+                        vx,
+                        vy,
+                    )
+                }
                 (None, Some((segs, (vx, vy)))) => {
                     log::info!(
                         "plane via drop: routed fallback for pad '{}' of '{}' \

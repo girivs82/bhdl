@@ -2096,7 +2096,49 @@ pub(crate) fn count_connected_sinks_with(
         // Ratsnest semantics: a pin is connected only if its touching
         // copper COMPONENT also reaches another pin (an orphan stub
         // touching one pad is not a connection).
-        let comps = route_components(route);
+        let mut comps = route_components(route);
+        // A drilled pad's barrel joins every layer: two pieces of track
+        // that meet only at such a pad are one piece (octo path; Arduino
+        // Uno: a header pin with a front track and an inner-layer track
+        // read as open, and every fallback tier ran for an hour).
+        if crate::routing::octo::enabled() {
+            for &(comp_id, pin_id) in &net.pins {
+                let Some(&ci) = comp_idx.get(&comp_id) else { continue };
+                let comp = &board.components[ci];
+                let Some(pin) = comp.pins.iter().find(|p| p.pin_id == pin_id) else { continue };
+                let Some(pad) = pin.pad.as_ref().filter(|p| p.drill_mm.is_some()) else { continue };
+                let (cos_t, sin_t) = (comp.theta.cos(), comp.theta.sin());
+                let px = comp.x + pin.dx * cos_t - pin.dy * sin_t;
+                let py = comp.y + pin.dx * sin_t + pin.dy * cos_t;
+                let half = pad.width_mm.min(pad.height_mm) / 2.0;
+                let mut first: Option<usize> = None;
+                for (si, sg) in route.segments.iter().enumerate() {
+                    let (dx, dy) = (sg.end.0 - sg.start.0, sg.end.1 - sg.start.1);
+                    let len2 = dx * dx + dy * dy;
+                    let t = if len2 <= 1e-12 {
+                        0.0
+                    } else {
+                        (((px - sg.start.0) * dx + (py - sg.start.1) * dy) / len2).clamp(0.0, 1.0)
+                    };
+                    let (cx, cy) = (sg.start.0 + t * dx, sg.start.1 + t * dy);
+                    if (px - cx).hypot(py - cy) >= sg.width_mm / 2.0 + half - 0.001 {
+                        continue;
+                    }
+                    match first {
+                        None => first = Some(comps[si]),
+                        Some(keep) if comps[si] != keep => {
+                            let gone = comps[si];
+                            for c in comps.iter_mut() {
+                                if *c == gone {
+                                    *c = keep;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let mut pin_comp: Vec<Option<usize>> = Vec::new();
         let mut pin_thru_plane: Vec<bool> = Vec::new();
         let mut pin_fill: Vec<bool> = Vec::new();

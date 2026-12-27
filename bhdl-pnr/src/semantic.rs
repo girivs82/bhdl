@@ -1930,7 +1930,16 @@ fn default_package_for_category(category: &str, pin_count: usize) -> String {
     // copper) — the honest failure, but a fitting default avoids it.
     let ic_by_pins = |n: usize| -> &'static str {
         match n {
-            0..=8 => "SOIC-8",
+            // The smallest pattern that carries every pin: a two-pin
+            // part of an unknown class is a chip part, not an 8-pin IC
+            // with six pads on no net (Arduino Uno: varistors, fuse,
+            // crystal, push button and DC jack all shipped as SOIC-8,
+            // and the board read as crowded with idle pins).
+            0..=2 => "1206",
+            3 => "SOT-23",
+            4..=5 => "SOT-23-5",
+            6 => "SOT-23-6",
+            7..=8 => "SOIC-8",
             9..=14 => "SOIC-14",
             15..=16 => "SOIC-16",
             17..=32 => "TQFP-32",
@@ -1952,7 +1961,8 @@ fn default_package_for_category(category: &str, pin_count: usize) -> String {
         "voltage_regulator" if pin_count <= 5 => "SOT-23-5",
         "voltage_regulator" if pin_count <= 6 => "SOT-23-6",
         "voltage_regulator" => ic_by_pins(pin_count),
-        "microcontroller" => "TQFP-64",
+        "microcontroller" if pin_count > 32 => "TQFP-64",
+        "microcontroller" => "TQFP-32",
         _ => ic_by_pins(pin_count),
     }
     .to_string()
