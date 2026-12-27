@@ -17896,16 +17896,45 @@ fn plane_via_drops(
                     None
                 };
             let (stub_segs, vx, vy) = match (placed_at, routed) {
-                (Some((vx, vy)), _) => (
-                    vec![RouteSegment {
-                        layer: stub_layer,
-                        start: (px, py),
-                        end: (vx, vy),
-                        width_mm: share,
-                    }],
-                    vx,
-                    vy,
-                ),
+                (Some((vx, vy)), _) => {
+                    // A site found around the pad's projection into a
+                    // split region lies at any angle from the pad: draw
+                    // the stub as a 45-degree leg and a straight one
+                    // where both are clear (octo path; Arduino Uno: two
+                    // off-angle supply stubs).
+                    let (dx, dy) = (vx - px, vy - py);
+                    let (adx, ady) = (dx.abs(), dy.abs());
+                    let d = adx.min(ady);
+                    let bent = (routing::octo::enabled() && d > 1e-6 && (adx - ady).abs() > 1e-6)
+                        .then(|| {
+                            [
+                                (px + d * dx.signum(), py + d * dy.signum()),
+                                (vx - d * dx.signum(), vy - d * dy.signum()),
+                            ]
+                            .into_iter()
+                            .find(|&c| {
+                                cidx.first_conflict((px, py), c, share, stub_layer, net.id).is_none()
+                                    && cidx.first_conflict(c, (vx, vy), share, stub_layer, net.id).is_none()
+                            })
+                        })
+                        .flatten();
+                    let pts: Vec<(f64, f64)> = match bent {
+                        Some(c) => vec![(px, py), c, (vx, vy)],
+                        None => vec![(px, py), (vx, vy)],
+                    };
+                    (
+                        pts.windows(2)
+                            .map(|w| RouteSegment {
+                                layer: stub_layer,
+                                start: w[0],
+                                end: w[1],
+                                width_mm: share,
+                            })
+                            .collect(),
+                        vx,
+                        vy,
+                    )
+                }
                 (None, Some((segs, (vx, vy)))) => {
                     log::info!(
                         "plane via drop: routed fallback for pad '{}' of '{}' \
